@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Read Codex quota events for the two usage formats accepted by Clawdmeter."""
+
+import json
+import math
+import os
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def last_snapshot(path):
+    # Keep the cost of a poll bounded even when a Codex chat is very long.
+    with path.open("rb") as log:
+        offset = max(0, log.seek(0, os.SEEK_END) - 4 * 1024 * 1024)
+        log.seek(offset)
+        if offset:
+            log.readline()
+        for line in reversed(log.read().splitlines()):
+            if b'"rate_limits"' not in line or b'"token_count"' not in line:
+                continue
+            try:
+                event = json.loads(line)
+                payload = event.get("payload")
+                if event.get("type") != "event_msg" or not isinstance(payload, dict):
+                    continue
+                limits = payload.get("rate_limits")
+                if payload.get("type") != "token_count" or not isinstance(limits, dict):
+                    continue
+                if limits.get("limit_id") not in (None, "codex"):
+                    continue
+                stamp = datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00"))
+                return stamp.timestamp(), limits
+            except (KeyError, ValueError, UnicodeError):
+                continue
+
+
+def read_limits(now):
+    sessions = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "sessions"
+    files = []
+    for path in sessions.glob("*/*/*/rollout-*.jsonl"):
+        try:
+            files.append((path.stat().st_mtime, path))
+        except FileNotFoundError:
+            continue
+    # A resumed chat can live in a folder created months ago.
+    latest = None
+    for modified, path in sorted(files, reverse=True):
+        if modified < now - 7 * 86400 or (latest and modified < latest[0] - 1):
+            break
+        try:
+            snapshot = last_snapshot(path)
+        except FileNotFoundError:
+            continue
+        if snapshot and (latest is None or snapshot[0] > latest[0]):
+            latest = snapshot
+    if latest is None:
+        raise ValueError("No recent Codex quota event")
+    return latest[1]
+
+
+def usage_output(limits, stream, now):
+    windows = {}
+    lines = []
+    labels = {300: ("five_hour", "Current session"), 10080: ("seven_day", "Current week (all models)")}
+    for slot in ("primary", "secondary"):
+        window = limits.get(slot) or {}
+        label = labels.get(window.get("window_minutes"))
+        if not label:
+            continue
+        percent = window.get("used_percent")
+        reset = window.get("resets_at")
+        if type(percent) not in (int, float) or not math.isfinite(percent) or percent < 0:
+            raise ValueError("Invalid Codex quota percentage")
+        if type(reset) not in (int, float) or not math.isfinite(reset) or reset <= now:
+            continue
+        key, title = label
+        windows[key] = {"utilization": percent / 100, "resetsAt": int(reset)}
+        date = datetime.fromtimestamp(reset, timezone.utc).strftime("%b %d, %Y, %H:%M (UTC)")
+        lines.append(f"{title}: {percent}% used · resets {date}")
+    if not windows:
+        raise ValueError("No current five-hour or weekly Codex quota in the local sessions")
+    if stream:
+        return {"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": windows}}
+    result = {"result": "\n".join(lines)}
+    slots = [limits.get(slot) for slot in ("primary", "secondary")]
+    if all(slot is None or slot.get("window_minutes") == 10080 for slot in slots):
+        result["no_session_limit"] = True
+    return result
+
+
+if __name__ == "__main__":
+    try:
+        args = sys.argv[1:]
+        output_format = args[args.index("--output-format") + 1]
+        if output_format not in ("json", "stream-json"):
+            raise ValueError("Unsupported Clawdmeter output format")
+        now = time.time()
+        print(json.dumps(usage_output(read_limits(now), output_format == "stream-json", now)))
+    except (ValueError, OSError, IndexError) as error:
+        sys.exit(str(error))

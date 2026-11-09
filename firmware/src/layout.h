@@ -72,6 +72,9 @@ Layout layout_compute(const LayoutShape& shape);
 // The header's room for text in the title's place (the next meeting) and the
 // y of its middle; 0 when the header has no title at all.
 int16_t layout_title_room(const Layout& L, int16_t* mid_y);
+// The first card's y when it's shown alone (an account with no 5-hour limit,
+// acct "week"): centred on the space the two cards take.
+int16_t layout_lone_card_y(const Layout& L);
 
 // Corner icon sizes the layout plans with (ui.cpp checks them against the art).
 #define LAYOUT_LOGO_SLOT        80   // logo.h LOGO_HEIGHT

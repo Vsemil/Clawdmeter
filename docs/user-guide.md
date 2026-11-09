@@ -132,6 +132,28 @@ the line, amber when it's ahead, and red at the limit. Off (the default),
 the bars go amber at 50% and red at 80%. A bar with no reset time yet keeps
 those colours, and spend-capped accounts are unchanged.
 
+**Colors** sets the board's palette. **System theme**, the default, follows
+this computer's light or dark mode: the board shows **Dark** (its own
+palette) or **Light** and switches within a couple of seconds when the mode
+changes, while usage is current (with stale numbers it waits for the next
+reading). **Solarized** does the same between **Solarized Dark** and
+**Solarized Light**.
+Pick Dark, Light or another theme to keep one palette, or **Custom +** to
+choose each colour. The e-paper board stays black on white whatever is
+chosen. A setup that makes things dark only through `GTK_THEME` (common on
+tiling window managers) and leaves the desktop's colour scheme at its
+default gets the Light board with System theme or Solarized: pick Dark or
+Solarized Dark there.
+
+Accounts with no 5-hour limit, such as Ultra (formerly Max 20x) once
+Anthropic has verified the account, show only the **Weekly** meter on the
+device, the Overview page and the tray. Clawdmeter goes by what the usage
+server reports, not by the plan's name: an Ultra account that isn't verified
+yet still has a temporary 5-hour limit and keeps the Session meter until the
+limit goes. For these accounts the reset chime and Clawd's fresh-window jump
+mark the weekly reset. Firmware older than this change keeps showing the
+session as not started; update it from the Flash page.
+
 The device boots to the meters. Clawd performs his shows right on them,
 in front of the panels. Tap a show or the screensaver to send him back to
 his seat.
@@ -182,7 +204,7 @@ seconds and preserves comments and unknown keys when saving.
 
 | Key | Default | Effect |
 | --- | --- | --- |
-| `config_dirs` | `~/.claude` | Comma-separated Claude Code config folders. The app selects the account whose session usage increased most recently. `CLAUDE_CONFIG_DIR` supplies the default when this key is absent. |
+| `config_dirs` | `~/.claude` | Comma-separated Claude Code config folders. The app selects the account whose usage increased most recently (session usage, or weekly usage on an account with no 5-hour limit); before any rise, the one with the highest percentage. `CLAUDE_CONFIG_DIR` supplies the default when this key is absent. |
 | `reset_chime` | `off` | Chime on the device when the session usage resets (boards with a speaker). The older `chime` key still works. |
 | `alert_chime` | `off` | Chime on the device when Claude needs you (boards with a speaker). The older `beep` key still works. |
 | `desktop_chime` | `off` | Play the same chime on this computer when Claude needs you. Follows `alert_on`. |
@@ -191,6 +213,8 @@ seconds and preserves comments and unknown keys when saving.
 | `attention_anim` | `2m` | How long Clawd points and waves for an alert: `off`, `10s`, `30s` or `2m`. The alert itself is unchanged. Set with **Attention animation** on the Device page. |
 | `pace_marker` | `off` | `on` marks the elapsed share of each usage window on the device's bars and colours them by pace. Set with **Pace marker** on the Device page. |
 | `meeting_title` | `on` | Today's next meeting from `calendar` in place of the device's title or clock, scrolling when it doesn't fit; `off` keeps the title. Set with **Next meeting** on the Device page. |
+| `theme` | `system` | The device's colours, Clawd's included: `system` (Dark or Light, following this computer's light or dark mode, and switching when it does; `clawd`, the old default, means the same), `dark` (the board's own palette), `light`, `catppuccin_mocha`, `dracula`, `gruvbox`, `monokai`, `nord`, `one_dark`, `solarized` (Solarized Dark or Light, following the mode like `system`), `solarized_dark`, `solarized_light`, `tokyo_night`, or `custom` for the `color_*` keys below. Set with **Colors** on the Device page. |
+| `color_<name>` | the default palette | The custom theme's colours as `rrggbb` (no `#`, which starts a comment): `color_bg`, `color_panel`, `color_text`, `color_dim`, `color_accent`, `color_green`, `color_amber`, `color_red`, `color_bar_bg`, `color_clawd`, `color_eye`. Used only with `theme = custom` and kept while a preset is chosen. Set with **Custom +** under **Colors** on the Device page (a swatch or a typed hex code). The first time, Custom starts from the theme you're on and writes all eleven keys; from then on it keeps its own colours. |
 | `poll_interval` | automatic | Override working and no-hooks polling intervals, in seconds. The scheduler enforces at least 120 seconds per account. Quiet and other-account schedules still apply. |
 | `heartbeat_interval` | `60` | Resend cached readings between usage checks. This does not fetch usage. Keep the default unless diagnosing the connection. |
 | `claude_path` | found on `PATH` | Full path to the Claude Code executable, if detection fails. |

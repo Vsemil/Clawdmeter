@@ -2,22 +2,22 @@
 //!
 //! Keys match `payload_parse()` in `firmware/src/payload.cpp`, in the order
 //! the old daemons wrote them, plus the additive fast-clock fields `a`, `e`,
-//! `es`, `n`, `rp`, Clawd's settings `lv` and `aa`, and the interface
-//! language `lg` (old firmware ignores unknown keys).
+//! `es`, `n`, `rp` and device settings including `lv`, `aa`, `lg`, `pm` and `th`.
 
 use chrono::{DateTime, Datelike, Months, TimeZone, Utc};
 use serde::Serialize;
 
-use crate::config::ClockMode;
+use crate::config::{ClockMode, Palette};
 use crate::usage::{SpendPeriod, UsageReading};
 
 /// One device payload. `None` fields are omitted.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Payload {
-    /// Session % used.
+    /// Session % used (spend % for "ent"; 0 for "week").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub s: Option<u32>,
-    /// Minutes until the session resets; -1 = window not started.
+    /// Minutes until the session resets; -1 = window not started (always
+    /// for "week").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sr: Option<i64>,
     /// Weekly % used.
@@ -30,7 +30,8 @@ pub struct Payload {
     /// or "overage" (extra usage is paying). Stored, not shown, by the firmware.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub st: Option<String>,
-    /// Account kind: "pro" (5h/7d windows) or "ent" (spending limit).
+    /// Account kind: "pro" (5h/7d windows), "week" (weekly windows only, no
+    /// 5-hour limit, e.g. verified Ultra) or "ent" (spending limit).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acct: Option<String>,
     /// Enterprise: % of the billing period elapsed.
@@ -120,6 +121,11 @@ pub struct Payload {
     /// value it got.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pm: Option<u8>,
+    /// The device's colours: 11 six-digit hex colours run together
+    /// ([`crate::config::Palette::to_hex`]). The device keeps the last value
+    /// it got.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub th: Option<Palette>,
 }
 
 /// The device keeps this many characters of a model name (`fn`).
@@ -128,7 +134,7 @@ pub const SCOPED_NAME_LIMIT: usize = 12;
 /// Every key [`Payload`] can emit, in serialization order.
 pub const PAYLOAD_KEYS: &[&str] = &[
     "s", "sr", "w", "wr", "st", "acct", "tp", "pd", "rd", "t", "tf", "c", "ok", "b", "m", "x", "a", "e", "es", "n",
-    "rp", "lv", "aa", "lg", "k", "pj", "f", "fn", "er", "vo", "nm", "pm",
+    "rp", "lv", "aa", "lg", "k", "pj", "f", "fn", "er", "vo", "nm", "pm", "th",
 ];
 /// The fast-clock keys added in v0.4 (old firmware ignores them).
 pub const ADDITIVE_KEYS: &[&str] = &["a", "e", "es", "n", "rp"];
@@ -277,13 +283,17 @@ impl Payload {
         };
         // Several model-scoped limits: the device shows the hottest.
         let scoped = r.models.iter().max_by_key(|(_, win)| win.pct);
+        // No 5-hour limit: `s`/`sr` stay "not started", so firmware that
+        // doesn't know "week" draws exactly what it always did; newer
+        // firmware shows `w`/`wr` alone and follows the week.
+        let acct = if r.no_session_limit() { "week" } else { "pro" };
         Payload {
             s: Some(s),
             sr: Some(sr),
             w: Some(w),
             wr: Some(wr),
             st: Some(st.to_owned()),
-            acct: Some("pro".to_owned()),
+            acct: Some(acct.to_owned()),
             ok: true,
             f: scoped.map(|(_, win)| win.pct),
             fn_: scoped.map(|(name, _)| name.chars().take(SCOPED_NAME_LIMIT).collect()),
@@ -319,26 +329,34 @@ impl Payload {
         serde_json::to_string(self).expect("payload serializes")
     }
 
-    /// JSON for one write of at most `limit` bytes: shorten the alert message,
-    /// then drop it, until it fits (Python daemon's `encode_payload`).
+    /// Fit variable-length text to the BLE write, including JSON escaping.
+    /// Keep usage, alert kind and settings even when Cyrillic text and the
+    /// palette arrive together.
     pub fn encode(&self, limit: usize) -> Vec<u8> {
-        let mut data = self.to_json().into_bytes();
-        let mut p = self.clone();
-        let mut msg = p.m.clone().unwrap_or_default();
-        while data.len() > limit && !msg.is_empty() {
-            let over = data.len() - limit;
-            let keep = msg.len().saturating_sub(over + 3);
-            msg.truncate(keep);
-            let trimmed = msg.trim_end().to_owned();
-            msg = trimmed;
-            p.m = Some(if msg.is_empty() { String::new() } else { format!("{msg}...") });
-            data = p.to_json().into_bytes();
+        let mut bytes = self.to_json().into_bytes();
+        if bytes.len() <= limit {
+            return bytes;
         }
-        if data.len() > limit {
-            p.m = None;
-            data = p.to_json().into_bytes();
+        let mut fields = serde_json::to_value(self).expect("payload serializes");
+        for key in ["m", "nm", "pj", "fn"] {
+            while bytes.len() > limit {
+                let Some(text) = fields[key].as_str() else { break };
+                let mut keep = text.len().saturating_sub(bytes.len() - limit + 3);
+                while !text.is_char_boundary(keep) {
+                    keep -= 1;
+                }
+                if keep == 0 {
+                    fields.as_object_mut().expect("payload is an object").remove(key);
+                } else {
+                    fields[key] = format!("{}...", text[..keep].trim_end()).into();
+                }
+                bytes = serde_json::to_vec(&fields).expect("payload serializes");
+            }
+            if bytes.len() <= limit {
+                break;
+            }
         }
-        data
+        bytes
     }
 }
 
@@ -517,6 +535,27 @@ mod tests {
     }
 
     #[test]
+    fn palette_and_long_russian_alert_fit_a_ble_write() {
+        let payload = Payload {
+            m: Some("ж".repeat(60)),
+            pj: Some("\"".repeat(90)),
+            nm: Some("\"".repeat(60)),
+            th: Some(Palette::default()),
+            lg: Some("ru".into()),
+            k: Some("permission".into()),
+            ok: true,
+            ..Default::default()
+        };
+        for limit in [500, 419, 350] {
+            let bytes = payload.encode(limit);
+            assert!(bytes.len() <= limit);
+            let written: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(written["k"], "permission");
+            assert!(written["th"].is_string());
+        }
+    }
+
+    #[test]
     fn full_payload_key_order() {
         let pl = Payload {
             s: Some(1),
@@ -551,6 +590,7 @@ mod tests {
             vo: Some(10),
             nm: Some("10:00 Sync".into()),
             pm: Some(1),
+            th: Some(Palette::default()),
         };
         let v: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&pl.to_json()).unwrap();
         // serde_json's Map is sorted without preserve_order; check membership.

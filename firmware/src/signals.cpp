@@ -10,6 +10,7 @@ static char     last_event = '\0';
 static int      sessions   = -1;
 static float    last_pct   = -1.0f;   // the last real session %, for the limit thresholds
 static const float LIMIT_STEPS[] = { 80.0f, 95.0f };
+static int      meter_kind = -1;   // usage_meter_kind of the last real sample
 
 void signals_clear(void) {
     hooks_seen = false;
@@ -18,6 +19,7 @@ void signals_clear(void) {
     last_event = '\0';
     sessions = -1;
     last_pct = -1.0f;
+    meter_kind = -1;
     usage_rate_clear();
 }
 
@@ -37,6 +39,19 @@ SignalsUpdate signals_ingest_at(const UsageData* d, uint32_t now_ms) {
     // session % (it parses as 0), so it must not reach the rate ring or the
     // reset detector (it would read as a fresh window and fire the chime).
     const bool real_sample = d->ok && !d->replay;
+    // The main meter changed what it measures (session, week or spend: an
+    // account verified for no 5-hour limit, or a reading that couldn't tell
+    // after an app restart). Its numbers aren't comparable: start over
+    // rather than read the jump as a reset.
+    if (real_sample) {
+        const int kind = usage_meter_kind(d);
+        if (meter_kind >= 0 && kind != meter_kind) {
+            usage_rate_restart();
+            last_pct = -1.0f;
+            u.meter_kind_changed = true;
+        }
+        meter_kind = kind;
+    }
     u.session_reset = usage_rate_sample_at(now_ms, d->session_pct, !real_sample);
 
     // The limit is close: a real sample rising through a threshold. The

@@ -486,3 +486,7 @@ int16_t layout_title_room(const Layout& L, int16_t* mid_y) {
     if (mid_y) *mid_y = L.title_y[0] + line_h(L.title_font[0]) / 2;
     return 2 * ((left < right ? left : right) - TITLE_GAP);
 }
+
+int16_t layout_lone_card_y(const Layout& L) {
+    return L.card[0].y + (stack_bottom(L) - L.card[0].y - L.card[0].h) / 2;
+}

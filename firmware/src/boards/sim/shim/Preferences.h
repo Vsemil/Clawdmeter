@@ -16,4 +16,7 @@ public:
     // Char-buffer string overloads only (no Arduino String in the sim).
     size_t  getString(const char* key, char* value, size_t max_len);
     size_t  putString(const char* key, const char* value);
+    bool    isKey(const char* key);
+    size_t  getBytes(const char* key, void* buf, size_t max_len);
+    size_t  putBytes(const char* key, const void* value, size_t len);
 };

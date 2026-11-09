@@ -68,6 +68,8 @@ struct Items {
     status: MenuItem,
     account: MenuItem,
     session: MenuItem,
+    /// `session` is in the menu (it leaves it with no 5-hour limit).
+    session_listed: Cell<bool>,
     weekly: MenuItem,
     refresh: MenuItem,
     mute: CheckMenuItem,
@@ -86,6 +88,7 @@ impl Items {
             status: MenuItem::new(format!("Clawdmeter · {}", tr("Starting")), false, None),
             account: MenuItem::new(tr("No usage data yet"), false, None),
             session: MenuItem::new(tr("Session  –"), false, None),
+            session_listed: Cell::new(true),
             weekly: MenuItem::new(tr("Weekly  –"), false, None),
             refresh: MenuItem::new("", true, None),
             mute: CheckMenuItem::new("", true, false, None),
@@ -138,6 +141,16 @@ impl Items {
             (None, _) if snap.logged_out => tr("Open Claude Code to sign in").into(),
             (None, _) => tr("No usage data yet").into(),
         });
+        // No 5-hour limit (verified Ultra): no Session line at all. It goes
+        // back above Weekly, after the status, account and separator.
+        let listed = !snap.no_session_limit;
+        if listed != self.session_listed.get() {
+            let done = if listed { self.menu.insert(&self.session, 3) } else { self.menu.remove(&self.session) };
+            match done {
+                Ok(()) => self.session_listed.set(listed),
+                Err(e) => log::warn!("tray menu: {e}"),
+            }
+        }
         self.session.set_text(match snap.session_pct {
             Some(p) if snap.window_started => trf("Session  {}%", &[&p]),
             Some(_) => tr("Session  not started").into(),
@@ -170,8 +183,10 @@ fn icon_for(state: TrayState) -> Option<Icon> {
 
 fn tooltip(snap: &StatusSnapshot) -> String {
     let mut t = format!("Clawdmeter · {}", snap.tray_state().label());
-    if let (Some(s), Some(w)) = (snap.session_pct, snap.week_pct) {
-        t.push_str(&trf(" · Session {}% · Weekly {}%", &[&s, &w]));
+    match (snap.session_pct, snap.week_pct) {
+        (Some(s), Some(w)) => t.push_str(&trf(" · Session {}% · Weekly {}%", &[&s, &w])),
+        (None, Some(w)) if snap.no_session_limit => t.push_str(&trf(" · Weekly {}%", &[&w])),
+        _ => {}
     }
     t
 }
@@ -234,6 +249,7 @@ impl TrayApp {
                 }
             }
             AppCommand::CheckUpdate => self.check_now.store(true, Ordering::SeqCst),
+            AppCommand::SettingsChanged => self.send(Command::ReloadSettings),
             AppCommand::Quit => return false,
         }
         true
@@ -517,4 +533,18 @@ fn run_locked(paths: Paths, _lock: Option<std::fs::File>) -> i32 {
         }),
     );
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tooltip_leaves_out_a_session_with_no_limit() {
+        let snap = StatusSnapshot { session_pct: Some(5), week_pct: Some(40), ..Default::default() };
+        assert!(tooltip(&snap).ends_with(" · Session 5% · Weekly 40%"));
+        let ultra = StatusSnapshot { session_pct: None, no_session_limit: true, ..snap.clone() };
+        assert!(tooltip(&ultra).ends_with(" · Weekly 40%"));
+        assert!(!tooltip(&ultra).contains("Session"));
+    }
 }

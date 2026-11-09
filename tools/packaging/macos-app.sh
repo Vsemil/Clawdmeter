@@ -12,7 +12,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 dest="${1:-/Applications}"
-ver="$(git describe --tags --always 2>/dev/null | sed 's/^v//')"
+ver="${CLAWDMETER_VERSION:-$(git describe --tags --always 2>/dev/null | sed 's/^v//')}"
 (cd desktop && CLAWDMETER_VERSION="$ver" cargo build --release --locked -p clawdmeter-app --features gpui/runtime_shaders)
 
 stage="$(mktemp -d)"
