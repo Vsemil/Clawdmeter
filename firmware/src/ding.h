@@ -25,3 +25,13 @@ int16_t ding_sample(uint32_t n, uint32_t rate, float gain);
 // The same strike at another pitch `f0` (Hz): the alert melodies
 // (melody.h) are sequences of these. ding_value() is f0 = 554.5.
 float ding_note_value(uint32_t n, uint32_t rate, float f0);
+// A softer envelope of the same C#5, for boards whose small speaker turns the
+// strike and click into a crack: a 15 ms raised-cosine attack, no strike, no
+// click, the 2nd and 3rd partials only, one 0.32 s ring and a 0.25 s
+// raised-cosine fade to silence at the end. Same length, about the same peak.
+// Firmware only (the desktop plays DING_STRIKE); a board picks it in its
+// ChimeConfig.
+enum DingStyle { DING_STRIKE = 0, DING_SOFT = 1 };
+
+float   ding_value_style(uint32_t n, uint32_t rate, DingStyle style);
+int16_t ding_sample_style(uint32_t n, uint32_t rate, float gain, DingStyle style);

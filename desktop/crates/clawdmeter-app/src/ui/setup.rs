@@ -246,7 +246,7 @@ impl SetupView {
             )))
             .child(div().max_w(px(460.)).text_center().child(para(
                 t,
-                tr("Connect your board with a USB data cable. Setup installs firmware, pairs Bluetooth, and optionally adds Claude Code hooks. Claude Code, or the Claude desktop app, must be installed and signed in."),
+                tr("Connect your board with a USB data cable. Setup installs firmware, pairs Bluetooth, and optionally adds Claude Code hooks. Sign in to Claude Code or Codex to monitor its usage."),
             )))
             .child(match &self.claude {
                 Some(c) => div()
@@ -358,6 +358,7 @@ impl SetupView {
                 n => trf(" Couldn't read {} accounts.", &[&n]),
             };
             match installed {
+                0 if total == 0 => (tr("Claude Code hooks are optional for Codex.").into(), Tone::Plain),
                 0 if unreadable == 0 => (tr("Hooks not installed. Add them from Hooks.").into(), Tone::Plain),
                 n => {
                     let tone = if n == total { Tone::Ok } else { Tone::Plain };

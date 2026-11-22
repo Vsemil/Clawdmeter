@@ -1,5 +1,6 @@
 #include "ui_text.h"
 #include <string.h>
+#include <stdio.h>
 
 // The language tables (ui_text.h). Pure data and lookups: no Arduino, so
 // test_layout can size every panel for each language.
@@ -83,8 +84,12 @@ const UiText UI_TEXT_EN = {
     { "To pair", "touch and hold here", "for 5 seconds" },
     { "Ready to pair", "choose Clawdmeter", "on your computer" },
     "keep holding...",
-    { "Session", "Weekly", "Spending", "Period" },
-    { "5h", "7d", "Spend", "Period" },
+    { "Session", "Weekly", "Spending", "Period", "Codex" },
+    { "5h", "7d", "Spend", "Period", "Codex" },
+    { "Resets expire", "Resets", "" },
+    { "No resets available", "None available", "None" },
+    { "Expiry dates unknown", "Dates unknown", "---" },
+    "+%d more", { "May 31", "Sep 30", "Nov 30", "Dec 31", "+9 more" },
     "Resets in %dm", "Resets in %dh %dm", "Resets in %dd %dh", "Not started",
     { "Resets in %dm", "Resets in %dh %dm", "Resets in %dd %dh" },
     "of spending limit", "Under pace", "On pace", "Over pace", "Resets %s",
@@ -110,8 +115,12 @@ const UiText UI_TEXT_RU = {
     { "Сопряжение", "коснитесь и держите", "5 секунд" },
     { "Можно сопрягать", "выберите Clawdmeter", "на компьютере" },
     "держите дальше...",
-    { "Сессия", "Неделя", "Расходы", "Период" },
-    { "5ч", "7д", "Расх.", "Пер." },
+    { "Сессия", "Неделя", "Расходы", "Период", "Codex" },
+    { "5ч", "7д", "Расх.", "Пер.", "Codex" },
+    { "Сроки сбросов", "Сбросы", "" },
+    { "Нет доступных сбросов", "Нет сбросов", "Нет" },
+    { "Сроки сбросов неизвестны", "Сроки неизвестны", "---" },
+    "Ещё %d", { "31 мая", "30 сен", "30 ноя", "31 дек", "Ещё 9" },
     "До сброса %dм", "До сброса %dч %dм", "До сброса %dд %dч", "Не начата",
     { "Через %dм", "Через %dч %dм", "Через %dд %dч" },
     "от лимита трат", "Ниже темпа", "В темпе", "Выше темпа", "Сброс %s",
@@ -146,6 +155,23 @@ const char* lang_err_text(const char* code) {
     for (int i = 0; i < 5; i++)
         if (code && !strcmp(code, CODES[i])) return S->st_err[i];
     return nullptr;
+}
+
+const char* lang_short_date(const char* wire, char* out, size_t capacity) {
+    if (S != &UI_TEXT_RU) return wire;
+    static const char* const en[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    static const char* const ru[] = { "янв", "фев", "мар", "апр", "мая", "июн",
+                                      "июл", "авг", "сен", "окт", "ноя", "дек" };
+    const size_t n = strlen(wire);
+    if ((n != 5 && n != 6) || wire[3] != ' ' || wire[4] < '0' || wire[4] > '9' ||
+        (n == 6 && (wire[5] < '0' || wire[5] > '9'))) return wire;
+    for (int i = 0; i < COUNT(en); i++) {
+        if (strncmp(wire, en[i], 3) != 0) continue;
+        snprintf(out, capacity, "%s %s", wire + 4, ru[i]);
+        return out;
+    }
+    return wire;
 }
 
 void lang_select(const UiText* t) {

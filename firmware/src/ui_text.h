@@ -1,5 +1,6 @@
 #pragma once
 #include "alert_kind.h"
+#include <stddef.h>
 
 // Every phrase the device shows, one table per language (lang.cpp). The app
 // picks the language with the payload's `lg` key; the device keeps it in NVS
@@ -23,9 +24,16 @@ struct UiText {
     const char* pair_holding;
 
     // Card pills: session, weekly, then the spend-capped account's spending
-    // and period. The short set is for panels too narrow for the long one.
-    const char* pill[4];
-    const char* pill_short[4];
+    // and period, then the Codex main meter. The short set is for panels too narrow for the long one.
+    const char* pill[5];
+    const char* pill_short[5];
+
+    // Codex reset credits. Shorter phrases are used on narrow panels.
+    const char* resets_title[3];
+    const char* resets_empty[3];
+    const char* resets_undated[3];
+    const char* resets_more;
+    const char* resets_chip_widest[5];
 
     // Reset line: "Resets in" countdown formats (minutes; hours + minutes;
     // days + hours) and what a missing session reset means.
@@ -93,3 +101,5 @@ const UiText* lang_find(const char* code);
 void lang_select(const UiText* t);
 // The `er` code's text in the table in use, nullptr for "" or unknown.
 const char* lang_err_text(const char* code);
+// Localize a host-formatted "Dec 31" for display, leaving unknown formats intact.
+const char* lang_short_date(const char* wire, char* out, size_t capacity);

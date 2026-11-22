@@ -3,10 +3,11 @@
 
 // Optional audio output: the ding (ding.h), played for an attention alert
 // and when the session window resets. ES8311 boards stream it through the
-// shared chime engine (chime.h); boards without sound no-op on init/tick and
-// ignore play requests.
+// shared chime engine (chime.h). Boards with a plain on/off buzzer play beeps
+// instead (buzzer.h: three per chime). Boards without sound
+// no-op on init/tick and ignore play requests.
 //
-// Playback is non-blocking: sound_hal_chime() only *queues* the ding and
+// Playback is non-blocking: sound_hal_chime() only *queues* the sound and
 // returns immediately, so the LVGL render loop never stalls.
 
 void sound_hal_init(void);
@@ -19,5 +20,6 @@ void sound_hal_melody(uint8_t melody);
 // scaled by `vo`, the app's quiet hours). The shared default ignores it; boards on the chime engine scale.
 void sound_hal_set_level(uint8_t pct);
 // Speaker tuning (`chime <gain> [volume]`): try a gain (0..1) and codec volume (0..100,
-// < 0 keeps it) until reboot, and play the ding. No-op without sound.
+// < 0 keeps it) until reboot, and play the ding. Buzzer boards just beep (nothing
+// to tune); no-op without sound.
 void sound_hal_tune(float gain, int volume);

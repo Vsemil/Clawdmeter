@@ -49,6 +49,15 @@ pub fn trf(en: &'static str, args: &[&dyn std::fmt::Display]) -> String {
     out
 }
 
+/// A reset credit's expiry date in the compact device/tray label.
+pub fn expiry_date(date: chrono::NaiveDate) -> String {
+    let pattern = match lang() {
+        Lang::En => "%b %-d",
+        Lang::Ru => "%d.%m",
+    };
+    date.format(pattern).to_string()
+}
+
 /// A message the core composed from fixed sentences (an account's usage
 /// error, `UsageError::user_message` / `usage::paused_message`), translated
 /// sentence by sentence; a sentence with no translation stays as it is.
@@ -58,6 +67,9 @@ pub fn core_message(msg: &str) -> String {
     }
     if let Some(t) = msg.strip_prefix("Usage paused by Anthropic until ") {
         return trf("Usage paused by Anthropic until {}.", &[&t.trim_end_matches('.')]);
+    }
+    if let Some(t) = msg.strip_prefix("Usage paused by OpenAI until ") {
+        return trf("Usage paused by OpenAI until {}.", &[&t.trim_end_matches('.')]);
     }
     let mut out = Vec::new();
     for sentence in msg.split_inclusive(". ").map(str::trim) {

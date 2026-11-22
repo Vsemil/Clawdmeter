@@ -8,12 +8,15 @@
 //! re-reads the file every few seconds.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use clawdmeter_core::autostart::{self, LaunchMode};
+use clawdmeter_core::buttons::{KeyChord, LabelStyle, MediaKey, Unmappable, MOD_ALT, MOD_CTRL, MOD_GUI, MOD_SHIFT};
 use clawdmeter_core::config::{
-    parse_rgb, AlertOn, AttentionAnim, ClockMode, ColorToken, ConfigFile, DeviceTheme, Lang, Palette, LIVELINESS_MAX,
+    parse_rgb, AlertOn, AttentionAnim, Button, ButtonAction, ClockMode, ColorToken, ConfigFile, DeviceTheme, Lang,
+    Palette, LIVELINESS_MAX,
 };
 use clawdmeter_core::launch::Unstable;
 use clawdmeter_core::platform::{Appearance, AppearanceWatch};
@@ -21,23 +24,25 @@ use clawdmeter_core::themes::{FollowTheme, FOLLOWING, PRESETS};
 use clawdmeter_core::{Paths, Settings};
 use clawdmeter_flash::device::{self, FirmwareInfo};
 use gpui::{
-    div, img, prelude::*, px, relative, rgb, Context, EventEmitter, FocusHandle, KeyDownEvent, PathPromptOptions,
-    SharedString, Window,
+    canvas, div, img, point, prelude::*, px, relative, rgb, Bounds, Context, Entity, EventEmitter, FocusHandle,
+    KeyDownEvent, Modifiers, ModifiersChangedEvent, PathBuilder, PathPromptOptions, Pixels, SharedString, Window,
 };
 
 use super::theme::{Theme, FONT_DISPLAY, FONT_MONO, R_ITEM, R_M, R_S};
+use super::update::UpdateView;
 use super::widgets::{
     button, caption, card, checkbox, field, field_stacked, heading, icon, notice, para, pill, segmented,
-    stepped_slider, subheading, toggle, ButtonKind, Tone,
+    stepped_slider, subheading, toggle, update_pill, ButtonKind, Tone,
 };
 use super::{command, live_status, not_running_text, run_blocking, Navigate, REFRESH};
+use crate::boards::{self, BoardInfo};
 use crate::diff::{line_diff, with_context, DiffLine};
 use crate::errors;
 use crate::hooks::install::{self as hooks, HookPlan, HookStatus, HOOKS};
 use crate::i18n::{tr, trf};
 use crate::ipc::{self, AppCommand, FirmwareRecord, StatusSnapshot};
 use crate::tilde;
-use crate::{boards, Page};
+use crate::Page;
 
 struct HookRow {
     dir: PathBuf,
@@ -120,6 +125,16 @@ pub struct SettingsView {
     hex_focus: FocusHandle,
     hex_draft: String,
     hex_focused: bool,
+    /// The Device page's button whose editor is open under its keycap.
+    button_open: Option<Button>,
+    /// Its shortcut recorder: the button listening for a key, the focus it
+    /// listens with (and whether it had it at the last render), the
+    /// modifiers held meanwhile, and why the last key couldn't be used.
+    recording: Option<Button>,
+    record_focus: FocusHandle,
+    record_focused: bool,
+    record_mods: Modifiers,
+    record_error: Option<(Button, String)>,
     /// The OS's light/dark mode, for the first Custom's preview and colours
     /// while System or Solarized is chosen. Watched only while the Device page shows, and
     /// never in tests (`follow_os`), where it stays Dark.
@@ -127,11 +142,21 @@ pub struct SettingsView {
     appearance_watch: Option<AppearanceWatch>,
     follow_os: bool,
     ticks: u32,
+    /// The Update page's view: a newer app release shows as a pill beside
+    /// the Settings heading.
+    update: Option<Entity<UpdateView>>,
 }
 
 impl EventEmitter<Navigate> for SettingsView {}
 
 impl SettingsView {
+    /// Follow the Update page's view, for the pill beside the Settings
+    /// heading.
+    pub fn follow_update(&mut self, update: Entity<UpdateView>, cx: &mut Context<Self>) {
+        cx.observe(&update, |_, _, cx| cx.notify()).detach();
+        self.update = Some(update);
+    }
+
     /// Build and load the config. USB is probed while the Device page is up.
     pub fn new(paths: Paths, page: Page, cx: &mut Context<Self>) -> Self {
         let mut v = Self::with_usb(paths, page, true, cx);
@@ -176,10 +201,17 @@ impl SettingsView {
             hex_focus: cx.focus_handle(),
             hex_draft: String::new(),
             hex_focused: false,
+            button_open: None,
+            recording: None,
+            record_focus: cx.focus_handle(),
+            record_focused: false,
+            record_mods: Modifiers::default(),
+            record_error: None,
             appearance: Appearance::default(),
             appearance_watch: None,
             follow_os: false,
             ticks: 0,
+            update: None,
         };
         v.reload();
         v.show(page, false, cx);
@@ -189,6 +221,8 @@ impl SettingsView {
     /// Put `page` on screen (`embedded`: inside the setup wizard). Other
     /// pages hide this view.
     pub fn show(&mut self, page: Page, embedded: bool, cx: &mut Context<Self>) {
+        self.stop_recording();
+        self.button_open = None;
         self.visible = matches!(page, Page::Device | Page::Accounts | Page::Hooks | Page::Settings);
         if !self.visible {
             self.sync_appearance();
@@ -220,6 +254,16 @@ impl SettingsView {
     /// Open or close the Settings page's Advanced section.
     pub fn show_advanced(&mut self, open: bool, cx: &mut Context<Self>) {
         self.advanced = open;
+        cx.notify();
+    }
+
+    /// Open a button's editor on the Device page (`record`: listening for a
+    /// shortcut).
+    pub fn edit_button(&mut self, b: Button, record: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.button_open = Some(b);
+        if record {
+            self.start_recording(b, window);
+        }
         cx.notify();
     }
 
@@ -311,6 +355,9 @@ impl SettingsView {
     /// Change settings: re-read the file, apply the change, write only the
     /// keys whose value differs.
     fn save(&mut self, change: impl FnOnce(&mut Settings, &mut ConfigFile)) {
+        // Any other control changed: the shortcut recorder stops listening,
+        // since clicking it doesn't take its focus.
+        self.stop_recording();
         let path = self.paths.config_file.clone();
         match write_settings(&self.paths, change) {
             Ok(()) => self.notice = None,
@@ -373,13 +420,20 @@ impl SettingsView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(tr("Add Claude Code account folder").into()),
+            prompt: Some(tr("Add Claude Code or Codex account folder").into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = this.update(cx, |v, cx| {
                     for p in paths {
-                        if !v.settings.config_dirs.contains(&p) {
+                        if v.settings.config_dirs.contains(&p) || v.settings.codex_dirs.contains(&p) {
+                            continue;
+                        }
+                        // A Codex home holds auth.json; anything else is a
+                        // Claude config dir.
+                        if clawdmeter_core::codex::is_codex_dir(&p) {
+                            v.save(|s, _| s.codex_dirs.push(p));
+                        } else {
                             v.save(|s, _| s.config_dirs.push(p));
                         }
                     }
@@ -725,6 +779,9 @@ impl SettingsView {
                 });
             }),
         ));
+        if let Some(buttons) = self.buttons_field(t, board, cx) {
+            pane = pane.child(buttons);
+        }
         pane = pane.child(self.colors_field(t, cx));
         let (me1, me2) = (cx.entity().downgrade(), cx.entity().downgrade());
         let (alert, reset) = (self.settings.alert_chime, self.settings.reset_chime);
@@ -732,7 +789,7 @@ impl SettingsView {
             .child(field(
                 t,
                 tr("Alert chime"),
-                tr("Chimes when Claude needs you, on boards with a speaker. Mute from the tray until restart."),
+                tr("Chimes when Claude needs you, on boards with a speaker or buzzer."),
                 toggle(t, "alert-chime", alert, true, move |_, _, cx| {
                     let _ = me1.update(cx, |v, cx| {
                         v.save(|s, _| s.alert_chime = !alert);
@@ -743,7 +800,8 @@ impl SettingsView {
             .child(field(
                 t,
                 tr("Session reset chime"),
-                tr("Chimes when your session usage resets (weekly usage, on accounts with no 5-hour limit), on boards with a speaker."),
+                tr("Chimes when your session usage resets, on boards with a speaker or buzzer. \
+                 On accounts with no 5-hour limit, that's the weekly usage."),
                 toggle(t, "reset-chime", reset, true, move |_, _, cx| {
                     let _ = me2.update(cx, |v, cx| {
                         v.save(|s, _| s.reset_chime = !reset);
@@ -755,8 +813,8 @@ impl SettingsView {
         let on = self.settings.update_check;
         pane = pane.child(field(
             t,
-            tr("Check for firmware updates"),
-            tr("Checks GitHub daily. Updates appear here and in the tray."),
+            tr("Check for updates"),
+            tr("Checks GitHub every 6 hours. Firmware updates appear here and in the tray, app updates in the sidebar."),
             toggle(t, "update-check", on, true, move |_, _, cx| {
                 let _ = me.update(cx, |v, cx| {
                     v.save(|s, _| s.update_check = !on);
@@ -838,15 +896,14 @@ impl SettingsView {
         let appearance = self.appearance;
         let preview = self.settings.custom_colors.unwrap_or_else(|| self.settings.colors(appearance));
         cards = cards.child(
-            theme_card(t, "custom", if on { "Custom" } else { "Custom +" }, theme_board(t, &preview), on).on_click(
-                move |_, window, cx| {
+            theme_card(t, "custom", if on { tr("Custom") } else { tr("Custom +") }, theme_board(t, &preview), on)
+                .on_click(move |_, window, cx| {
                     window.blur(); // the hex field shows the new colour
                     let _ = me.update(cx, |v, cx| {
                         v.save(|s, _| s.choose_custom(appearance));
                         cx.notify();
                     });
-                },
-            ),
+                }),
         );
         let mut body = div().w_full().flex().flex_col().gap(px(10.)).child(cards);
         if on {
@@ -1073,6 +1130,351 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// The Controls field: a keycap per button the board has, in the order
+    /// they sit on it, showing what it does. Clicking one opens its editor
+    /// underneath. Until the board is known, all three show by their usual
+    /// names; a board without buttons the app can remap has no field.
+    fn buttons_field(
+        &mut self,
+        t: &Theme,
+        board: Option<&BoardInfo>,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        const UNKNOWN: &[(Button, &str)] =
+            &[(Button::Primary, "BOOT"), (Button::Secondary, "Button 2"), (Button::Pwr, "PWR")];
+        let layout = board.map_or(UNKNOWN, |b| b.buttons);
+        if layout.is_empty() {
+            return None;
+        }
+        let open = self.button_open.and_then(|b| layout.iter().find(|(x, _)| *x == b).copied());
+        let mut row = div().w_full().flex().gap(px(10.));
+        for &(b, name) in layout {
+            let on = open.is_some_and(|(x, _)| x == b);
+            row = row.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .max_w(px(220.))
+                    .child(self.keycap(t, b, name, on, cx))
+                    .when(open.is_some(), |d| d.child(notch(t, on))),
+            );
+        }
+        let mut body = div().w_full().flex().flex_col().child(row);
+        if let Some((b, _)) = open {
+            body = body.child(self.button_editor(t, b, cx));
+        }
+        Some(field_stacked(t, tr("Controls"), tr("Remap the keybindings for the buttons"), body))
+    }
+
+    /// A button drawn as a key: its name on the board, then what it does.
+    fn keycap(&self, t: &Theme, b: Button, name: &'static str, open: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = button_id(b);
+        let action = self.settings.buttons[b.index()];
+        let listening = self.recording == Some(b);
+        let (glyph, label, hint) = match listening {
+            true => ("keyboard", tr("Press keys…").to_owned(), tr("Recording a shortcut")),
+            false => (action_icon(action), action_label(action, LabelStyle::current()), action_hint(b, action)),
+        };
+        let label_color = match (listening, action) {
+            (true, _) => t.focus,
+            (false, ButtonAction::None) => t.dim,
+            _ => t.text,
+        };
+        let mono = !listening && matches!(action, ButtonAction::Chord(_));
+        div()
+            .id(id)
+            .debug_selector(move || id.to_owned())
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .px(px(12.))
+            .pt(px(10.))
+            .pb(px(9.))
+            .rounded(px(R_M))
+            .border_1()
+            .border_b_3()
+            .border_color(if open { t.focus } else { t.line })
+            .bg(if open { t.selected } else { t.panel })
+            .cursor_pointer()
+            .when(!open, |d| d.hover(|s| s.bg(t.hover)))
+            .on_click(cx.listener(move |v, _, window, cx| {
+                v.toggle_editor(b, window);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.mute).child(name.to_uppercase()))
+                    .child(icon(
+                        if open { "chevron-down" } else { "chevron-right" },
+                        14.,
+                        if open { t.focus } else { t.mute },
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(icon(glyph, 16., if listening { t.focus } else { t.dim }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(15.))
+                            .text_color(label_color)
+                            .when(mono, |d| d.font_family(FONT_MONO).text_size(px(13.5)))
+                            .child(label),
+                    ),
+            )
+            .child(div().truncate().text_size(px(12.)).text_color(t.mute).child(hint))
+    }
+
+    /// A button's editor: keys, media keys, the board's own actions and a
+    /// recorded shortcut. Picking a choice closes it; a recorded shortcut
+    /// keeps it open for its modifiers and hold.
+    fn button_editor(&self, t: &Theme, b: Button, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = button_id(b);
+        let action = self.settings.buttons[b.index()];
+        let style = LabelStyle::current();
+        let me = cx.entity().downgrade();
+        let pick = Rc::new(move |a: ButtonAction, cx: &mut gpui::App| {
+            let _ = me.update(cx, |v, cx| {
+                v.button_open = None;
+                v.save(|s, _| s.buttons[b.index()] = a);
+                cx.notify();
+            });
+        });
+        let choice = |key: String, a: ButtonAction, label: String| {
+            let pick = pick.clone();
+            choice_chip(t, key, action_icon(a), label, action == a).on_click(move |_, _, cx| pick(a, cx))
+        };
+        let chips = || div().flex().flex_wrap().gap(px(6.));
+        let mut keys = chips();
+        for (i, a) in ButtonAction::KEYS.into_iter().enumerate() {
+            keys = keys.child(choice(format!("{id}-key-{i}"), a, a.label(style)));
+        }
+        let mut media = chips();
+        for (i, m) in MediaKey::ALL.into_iter().enumerate() {
+            media = media.child(choice(format!("{id}-media-{i}"), ButtonAction::Media(m), tr(m.label()).into()));
+        }
+        let other = chips()
+            .child(choice(format!("{id}-brightness"), ButtonAction::Brightness, tr("Brightness").into()))
+            .child(choice(format!("{id}-nothing"), ButtonAction::None, tr("Nothing").into()));
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .p(px(16.))
+            .rounded(px(R_M))
+            .bg(t.panel)
+            .child(editor_section(t, tr("Keys"), keys))
+            .child(editor_section(t, tr("Media"), media))
+            .child(editor_section(t, tr("Other"), other))
+            .child(editor_section(t, tr("Shortcut"), self.shortcut_editor(t, b, cx)))
+    }
+
+    /// The recorded shortcut (outlined while it's what the button does), a
+    /// Record/Cancel button, then the modifier and hold switches once there
+    /// is one, for combinations the OS keeps to itself while recording.
+    fn shortcut_editor(&self, t: &Theme, b: Button, cx: &mut Context<Self>) -> gpui::Div {
+        let id = button_id(b);
+        let style = LabelStyle::current();
+        let chord = match self.settings.buttons[b.index()] {
+            ButtonAction::Chord(c) => Some(c),
+            _ => None,
+        };
+        let recording = self.recording == Some(b);
+        let mods = &self.record_mods;
+        let (text, color, mono) = match (recording, chord) {
+            (true, _) => {
+                let mut held = 0;
+                for (on, bit) in
+                    [(mods.control, MOD_CTRL), (mods.shift, MOD_SHIFT), (mods.alt, MOD_ALT), (mods.platform, MOD_GUI)]
+                {
+                    if on {
+                        held |= bit;
+                    }
+                }
+                let prefix = style.prefix(held);
+                match prefix.is_empty() {
+                    true => (tr("Press a shortcut…").to_owned(), t.dim, false),
+                    false => (format!("{prefix}…"), t.text, true),
+                }
+            }
+            (false, Some(c)) => (c.label(style), t.text, true),
+            (false, None) => (tr("Record a shortcut").to_owned(), t.mute, false),
+        };
+        let chosen = chord.is_some() && !recording;
+        let mut shown = div()
+            .id(SharedString::from(format!("{id}-shortcut")))
+            .debug_selector(move || format!("{id}-shortcut"))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .min_w(px(200.))
+            .h(px(28.))
+            .px(px(10.))
+            .rounded(px(R_ITEM))
+            .bg(if chosen { t.selected } else { t.surface })
+            .border_1()
+            .border_color(if recording || chosen { t.focus } else { t.line })
+            .cursor_pointer()
+            .text_size(px(13.))
+            .text_color(color)
+            .child(icon("keyboard", 14., if recording { t.focus } else { t.dim }))
+            .child(div().when(mono, |d| d.font_family(FONT_MONO)).child(text))
+            .on_click(cx.listener(move |v, _, window, cx| {
+                v.start_recording(b, window);
+                cx.notify();
+            }));
+        if recording {
+            shown = shown
+                .track_focus(&self.record_focus)
+                .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| v.record_key(ev, window, cx)))
+                .on_modifiers_changed(cx.listener(|v, ev: &ModifiersChangedEvent, _, cx| {
+                    v.record_mods = ev.modifiers;
+                    cx.notify();
+                }));
+        }
+        let me = cx.entity().downgrade();
+        let action = button(
+            t,
+            SharedString::from(format!("{id}-record")),
+            if recording { tr("Cancel") } else { tr("Record") },
+            ButtonKind::Small,
+            true,
+            move |_, window, cx| {
+                let _ = me.update(cx, |v, cx| {
+                    if recording {
+                        v.stop_recording();
+                        window.blur();
+                    } else {
+                        v.start_recording(b, window);
+                    }
+                    cx.notify();
+                });
+            },
+        );
+        let mut recorder = div().flex().items_center().gap(px(8.)).child(shown).child(action);
+        if recording {
+            // A click anywhere but here stops listening (a click on blank page
+            // takes no focus, so the focus check in render can't see it).
+            recorder = recorder.on_mouse_down_out(cx.listener(|v, _, window, cx| {
+                v.stop_recording();
+                window.blur();
+                cx.notify();
+            }));
+        }
+        let mut editor = div().flex().flex_col().gap(px(8.)).child(recorder);
+        if let Some((_, msg)) = self.record_error.as_ref().filter(|(eb, _)| *eb == b) {
+            editor = editor.child(
+                div()
+                    .debug_selector(move || format!("{id}-error"))
+                    .text_size(px(12.5))
+                    .text_color(t.bad)
+                    .child(msg.clone()),
+            );
+        }
+        let Some(c) = chord else { return editor };
+        let mut row = div().flex().flex_wrap().items_center().gap(px(6.));
+        for bit in [MOD_CTRL, MOD_SHIFT, MOD_ALT, MOD_GUI] {
+            let on = c.mods & bit != 0;
+            let me = cx.entity().downgrade();
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("{id}-mod-{bit}")))
+                    .debug_selector(move || format!("{id}-mod-{bit}"))
+                    .flex()
+                    .items_center()
+                    .h(px(28.))
+                    .px(px(10.))
+                    .rounded(px(R_ITEM))
+                    .border_1()
+                    .border_color(if on { t.focus } else { t.line })
+                    .bg(if on { t.selected } else { t.surface })
+                    .text_size(px(13.))
+                    .text_color(if on { t.text } else { t.dim })
+                    .cursor_pointer()
+                    .child(modifier_name(style, bit))
+                    .on_click(move |_, _, cx| {
+                        let _ = me.update(cx, |v, cx| {
+                            v.save(|s, _| {
+                                s.buttons[b.index()] = ButtonAction::Chord(KeyChord { mods: c.mods ^ bit, ..c })
+                            });
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+        if b.can_hold() {
+            let me = cx.entity().downgrade();
+            row = row.child(div().w(px(10.))).child(toggle(
+                t,
+                SharedString::from(format!("{id}-hold")),
+                c.hold,
+                true,
+                move |_, _, cx| {
+                    let _ = me.update(cx, |v, cx| {
+                        v.save(|s, _| s.buttons[b.index()] = ButtonAction::Chord(KeyChord { hold: !c.hold, ..c }));
+                        cx.notify();
+                    });
+                },
+            ));
+            row = row.child(div().text_size(px(13.)).text_color(t.dim).child(tr("Hold while pressed")));
+        }
+        editor.child(row)
+    }
+
+    /// A keycap click: open its editor, or close it if it's open.
+    fn toggle_editor(&mut self, b: Button, window: &mut Window) {
+        if self.recording.is_some() {
+            self.stop_recording();
+            window.blur();
+        }
+        self.button_open = if self.button_open == Some(b) { None } else { Some(b) };
+    }
+
+    fn start_recording(&mut self, b: Button, window: &mut Window) {
+        self.recording = Some(b);
+        self.record_error = None;
+        self.record_mods = Modifiers::default();
+        self.record_focused = false;
+        window.focus(&self.record_focus);
+    }
+
+    fn stop_recording(&mut self) {
+        self.recording = None;
+        self.record_error = None;
+    }
+
+    /// A key while recording: the first one that maps to a HID key, with
+    /// the modifiers held, becomes the button's shortcut (keeping its hold
+    /// setting). Escape is recorded like any other key.
+    fn record_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(b) = self.recording else { return };
+        let m = &ev.keystroke.modifiers;
+        match KeyChord::from_keystroke(&ev.keystroke.key, m.control, m.alt, m.shift, m.platform) {
+            Ok(mut chord) => {
+                chord.hold = matches!(self.settings.buttons[b.index()], ButtonAction::Chord(c) if c.hold);
+                self.stop_recording();
+                window.blur();
+                self.save(|s, _| s.buttons[b.index()] = ButtonAction::Chord(chord));
+            }
+            Err(Unmappable(msg)) => self.record_error = Some((b, msg)),
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     fn accounts_pane(&mut self, t: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         let me = cx.entity().downgrade();
         let mut pane = div()
@@ -1091,9 +1493,16 @@ impl SettingsView {
             )))
             .child(para(
                 t,
-                tr("The default Claude Code folder is ~/.claude. Add a config folder for each other account you want to monitor. The device follows the account whose usage increased most recently (weekly usage, on accounts with no 5-hour limit)."),
+                tr("The default Claude Code folder is ~/.claude. Add a config folder for each other account you want \
+                 to monitor. The device follows the account whose usage increased most recently (weekly usage, on \
+                 accounts with no 5-hour limit), unless you pick one at the top of the Overview."),
             ))
-            .when_some(self.snap.as_ref(), |d, snap| {
+            .child(caption(
+                t,
+                tr("Codex accounts are a trial. ~/.codex is found on its own; add other Codex folders (the ones with an \
+                 auth.json) the same way."),
+            ))
+            .when_some(self.snap.as_ref().filter(|_| !self.settings.config_dirs.is_empty()), |d, snap| {
                 d.child(caption(
                     t,
                     match &snap.claude {
@@ -1106,9 +1515,13 @@ impl SettingsView {
             });
         let active = self.snap.as_ref().and_then(|s| s.account.clone());
         let errors: Vec<ipc::AccountError> = self.snap.as_ref().map(|s| s.errors.clone()).unwrap_or_default();
-        let only_one = self.settings.config_dirs.len() <= 1;
+        // The last Claude folder can't be removed; Codex folders always can.
+        let last_claude = self.settings.config_dirs.len() == 1;
         let mut list = div().flex().flex_col().rounded(px(R_M)).border_1().border_color(t.line);
-        for (i, d) in self.settings.config_dirs.clone().into_iter().enumerate() {
+        let rows = self.settings.config_dirs.iter().map(|d| (d.clone(), false));
+        let rows: Vec<(PathBuf, bool)> =
+            rows.chain(self.settings.codex_dirs.iter().map(|d| (d.clone(), true))).collect();
+        for (i, (d, codex)) in rows.into_iter().enumerate() {
             let ds = d.display().to_string();
             let err = errors.iter().find(|e| e.dir == ds).cloned();
             let is_active = active.as_deref() == Some(ds.as_str());
@@ -1141,7 +1554,30 @@ impl SettingsView {
                             .flex_1()
                             .min_w_0()
                             .gap(px(2.))
-                            .child(div().font_family(FONT_MONO).text_size(px(13.)).child(tilde(&ds, &self.paths.home)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(13.))
+                                            .child(tilde(&ds, &self.paths.home)),
+                                    )
+                                    .when(codex, |r| {
+                                        r.child(
+                                            div()
+                                                .px(px(7.))
+                                                .rounded(px(R_S))
+                                                .border_1()
+                                                .border_color(t.line)
+                                                .text_size(px(11.5))
+                                                .text_color(t.mute)
+                                                .child("Codex"),
+                                        )
+                                    }),
+                            )
                             .when(!meta.is_empty(), |d| {
                                 d.child(div().text_size(px(12.5)).text_color(t.mute).child(meta))
                             }),
@@ -1152,11 +1588,18 @@ impl SettingsView {
                         SharedString::from(format!("rm-{i}")),
                         tr("Remove"),
                         ButtonKind::Small,
-                        !only_one,
+                        codex || !last_claude,
                         move |_, _, cx| {
                             let dir = dir.clone();
                             let _ = me.update(cx, |v, cx| {
-                                v.save(|s, _| s.config_dirs.retain(|x| *x != dir));
+                                v.save(|s, _| {
+                                    s.config_dirs.retain(|x| *x != dir);
+                                    s.codex_dirs.retain(|x| *x != dir);
+                                    // A removed account can't stay on the device.
+                                    if s.device_account.as_ref() == Some(&dir) {
+                                        s.device_account = None;
+                                    }
+                                });
                                 cx.notify();
                             });
                         },
@@ -1165,8 +1608,8 @@ impl SettingsView {
         }
         pane = pane.child(list).child(caption(
             t,
-            if only_one {
-                tr("Removing a folder stops monitoring it; its files and installed hooks stay in place. The last folder can't be removed.")
+            if last_claude {
+                tr("Removing a folder stops monitoring it; its files and installed hooks stay in place. The last Claude Code folder can't be removed.")
             } else {
                 tr("Removing a folder stops monitoring it; its files and installed hooks stay in place.")
             },
@@ -1269,7 +1712,14 @@ impl SettingsView {
             }
             list = list.child(r);
         }
-        pane = pane.child(list);
+        pane = if self.hooks.is_empty() {
+            pane.child(para(
+                t,
+                tr("Claude Code hooks require a Claude Code account. Codex usage is monitored without them."),
+            ))
+        } else {
+            pane.child(list)
+        };
 
         if let Some(p) = &self.preview {
             let n = p.plans.len();
@@ -1444,7 +1894,18 @@ impl SettingsView {
         let me = cx.entity().downgrade();
         let on = self.autostart_on;
         let home = self.paths.home.clone();
-        let mut pane = div().flex().flex_col().gap(px(6.)).child(heading(t, tr("Settings"))).child(field(
+        // A newer app release, a skipped one included, opens the Update page.
+        let release = self.update.as_ref().and_then(|u| u.read(cx).available().map(str::to_owned));
+        let title = div().flex().items_center().justify_between().child(heading(t, tr("Settings"))).when_some(
+            release,
+            |d, tag| {
+                d.child(
+                    update_pill(t, "settings-app-update", &tag, false, true)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(Navigate(Page::Update)))),
+                )
+            },
+        );
+        let mut pane = div().flex().flex_col().gap(px(6.)).child(title).child(field(
             t,
             tr("Start at login"),
             tr("Opens Clawdmeter when you sign in."),
@@ -1505,25 +1966,43 @@ impl SettingsView {
                 ))));
         }
 
-        let poll = if self.settings.poll_interval_explicit {
-            PollChoice::Every(self.settings.poll_interval)
-        } else {
-            PollChoice::Auto
-        };
-        let mut options = vec![
-            (PollChoice::Auto, tr("Automatic")),
-            (PollChoice::Every(120), tr("While working: 2 min")),
-            (PollChoice::Every(300), tr("While working: 5 min")),
-        ];
-        let custom;
-        if let PollChoice::Every(n) = poll {
-            if n != 120 && n != 300 {
-                custom = trf("While working: {} s", &[&n]);
-                options.push((poll, custom.as_str()));
-            }
+        // Only macOS draws text beside a tray icon.
+        if cfg!(target_os = "macos") {
+            let me = cx.entity().downgrade();
+            let on = self.settings.menu_bar_usage;
+            pane = pane.child(field(
+                t,
+                tr("Show usage in the menu bar"),
+                tr("Shows the higher of your session and weekly usage beside the Clawd icon."),
+                toggle(t, "menu-bar-usage", on, true, move |_, _, cx| {
+                    let _ = me.update(cx, |v, cx| {
+                        v.save(|s, _| s.menu_bar_usage = !on);
+                        cx.notify();
+                    });
+                }),
+            ));
         }
-        let me = cx.entity().downgrade();
-        pane = pane.child(field_stacked(
+
+        if !self.settings.config_dirs.is_empty() {
+            let poll = if self.settings.poll_interval_explicit {
+                PollChoice::Every(self.settings.poll_interval)
+            } else {
+                PollChoice::Auto
+            };
+            let mut options = vec![
+                (PollChoice::Auto, tr("Automatic")),
+                (PollChoice::Every(120), tr("While working: 2 min")),
+                (PollChoice::Every(300), tr("While working: 5 min")),
+            ];
+            let custom;
+            if let PollChoice::Every(n) = poll {
+                if n != 120 && n != 300 {
+                    custom = trf("While working: {} s", &[&n]);
+                    options.push((poll, custom.as_str()));
+                }
+            }
+            let me = cx.entity().downgrade();
+            pane = pane.child(field_stacked(
             t,
             tr("Usage checks"),
             tr("Automatic checks every 3 minutes while working, then less often when quiet. Retry delays apply to every check."),
@@ -1546,8 +2025,9 @@ impl SettingsView {
                 });
             }),
         ));
+        }
         // A missing CLI stops everything, so it isn't tucked under Advanced.
-        if self.snap.as_ref().is_some_and(|s| s.claude.is_none()) {
+        if !self.settings.config_dirs.is_empty() && self.snap.as_ref().is_some_and(|s| s.claude.is_none()) {
             let cfgp = self.paths.config_file.clone();
             let label = if cfgp.exists() { tr("Open config") } else { tr("Create config") };
             pane = pane.child(
@@ -1705,6 +2185,12 @@ fn with_alpha(c: gpui::Rgba, a: f32) -> gpui::Hsla {
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.hex_focused = self.hex_focus.is_focused(window);
+        // The recorder stops when it loses focus (e.g. the hex field takes it).
+        let record_focused = self.record_focus.is_focused(window);
+        if self.recording.is_some() && self.record_focused && !record_focused {
+            self.stop_recording();
+        }
+        self.record_focused = record_focused;
         let t = Theme::for_appearance(window.appearance());
         let mut pane = match self.page {
             Page::Accounts => self.accounts_pane(&t, cx),
@@ -1719,6 +2205,135 @@ impl Render for SettingsView {
     }
 }
 
+fn action_label(action: ButtonAction, style: LabelStyle) -> String {
+    match action {
+        ButtonAction::Media(m) => tr(m.label()).to_owned(),
+        ButtonAction::None => tr("Nothing").to_owned(),
+        ButtonAction::Brightness => tr("Brightness").to_owned(),
+        _ => action.label(style),
+    }
+}
+
+/// A choice's icon in a button's editor, and on its keycap.
+fn action_icon(a: ButtonAction) -> &'static str {
+    match a {
+        ButtonAction::None => "ban",
+        ButtonAction::Space => "mic",
+        ButtonAction::Tab => "arrow-right-to-line",
+        ButtonAction::Enter => "corner-down-left",
+        ButtonAction::ShiftTab | ButtonAction::Escape | ButtonAction::Chord(_) => "keyboard",
+        ButtonAction::Brightness => "sun",
+        ButtonAction::Media(MediaKey::PlayPause) => "play",
+        ButtonAction::Media(MediaKey::Previous) => "skip-back",
+        ButtonAction::Media(MediaKey::Next) => "skip-forward",
+        ButtonAction::Media(MediaKey::VolumeDown) => "volume-1",
+        ButtonAction::Media(MediaKey::VolumeUp) => "volume-2",
+        ButtonAction::Media(MediaKey::Mute) => "volume-x",
+    }
+}
+
+/// The line under a keycap's action.
+fn action_hint(b: Button, a: ButtonAction) -> &'static str {
+    match a {
+        ButtonAction::None => tr("Unassigned"),
+        ButtonAction::Space if b.can_hold() => tr("Push to talk"),
+        ButtonAction::ShiftTab => tr("Claude Code mode"),
+        ButtonAction::Space | ButtonAction::Tab | ButtonAction::Enter | ButtonAction::Escape => tr("Key"),
+        ButtonAction::Brightness => tr("Cycles the brightness"),
+        ButtonAction::Media(_) => tr("Media key"),
+        ButtonAction::Chord(c) if c.hold && b.can_hold() => tr("Shortcut, held"),
+        ButtonAction::Chord(_) => tr("Shortcut"),
+    }
+}
+
+/// One choice in a button's editor: an icon and a label, outlined when it's
+/// what the button does.
+fn choice_chip(
+    t: &Theme,
+    id: String,
+    glyph: &'static str,
+    label: impl Into<SharedString>,
+    on: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let selector = id.clone();
+    let group = SharedString::from(id.clone());
+    let text = t.text;
+    div()
+        .id(SharedString::from(id))
+        .debug_selector(move || selector)
+        .group(group.clone())
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .h(px(28.))
+        .px(px(10.))
+        .rounded(px(R_ITEM))
+        .border_1()
+        .border_color(if on { t.focus } else { t.line })
+        .bg(if on { t.selected } else { t.surface })
+        .text_size(px(13.))
+        .whitespace_nowrap()
+        .text_color(if on { t.text } else { t.dim })
+        .cursor_pointer()
+        .when(!on, |d| d.hover(|s| s.bg(t.hover).text_color(text)))
+        .child(icon(glyph, 14., if on { t.text } else { t.dim }).group_hover(group, move |s| s.text_color(text)))
+        .child(label.into())
+}
+
+/// A section of a button's editor: what kind of choice, then the choices.
+fn editor_section(t: &Theme, label: &'static str, content: impl IntoElement) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(div().text_size(px(11.5)).text_color(t.mute).child(label.to_uppercase()))
+        .child(content)
+}
+
+/// The pointer from an open keycap down to its editor.
+fn notch(t: &Theme, on: bool) -> impl IntoElement {
+    let color = t.panel;
+    div().w_full().h(px(10.)).when(on, |d| {
+        d.child(
+            canvas(
+                |_, _, _| (),
+                move |bounds: Bounds<Pixels>, _, window, _| {
+                    let x = bounds.center().x;
+                    let mut path = PathBuilder::fill();
+                    path.move_to(point(x - px(9.), bounds.bottom()));
+                    path.line_to(point(x, bounds.top() + px(1.)));
+                    path.line_to(point(x + px(9.), bounds.bottom()));
+                    path.close();
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, color);
+                    }
+                },
+            )
+            .size_full(),
+        )
+    })
+}
+
+/// The debug-selector prefix of a button's keycap and editor.
+fn button_id(b: Button) -> &'static str {
+    match b {
+        Button::Primary => "button-primary",
+        Button::Secondary => "button-secondary",
+        Button::Pwr => "button-pwr",
+    }
+}
+
+/// A modifier switch's label: macOS spells the name out beside its symbol.
+fn modifier_name(style: LabelStyle, bit: u8) -> String {
+    match (style, bit) {
+        (LabelStyle::Mac, MOD_CTRL) => "⌃ Control".into(),
+        (LabelStyle::Mac, MOD_SHIFT) => "⇧ Shift".into(),
+        (LabelStyle::Mac, MOD_ALT) => "⌥ Option".into(),
+        (LabelStyle::Mac, _) => "⌘ Command".into(),
+        _ => style.modifier(bit).into(),
+    }
+}
+
 /// Re-read the config file, apply `change`, write only the keys whose
 /// value differs, and tell the tray's daemon to re-read it.
 pub(crate) fn write_settings(
@@ -1728,6 +2343,7 @@ pub(crate) fn write_settings(
     let path = &paths.config_file;
     let mut cfg = ConfigFile::load(path)?;
     let mut s = Settings::from_config(&cfg, paths, None);
+    s.discover_codex(&cfg, paths, std::env::var("CODEX_HOME").ok().as_deref());
     change(&mut s, &mut cfg);
     s.apply_to(&mut cfg, paths);
     if let Some(dir) = path.parent() {
@@ -1786,12 +2402,24 @@ fn theme_board(t: &Theme, c: &Palette) -> gpui::Div {
                 .bg(col(ColorToken::Panel))
                 .child(div().w(px(18.)).h(px(4.)).rounded(px(1.)).bg(col(ColorToken::Dim)))
                 .child(
+                    // The weekly bar: the fill, and the Fable overlay over it.
                     div()
+                        .relative()
                         .w_full()
                         .h(px(5.))
                         .rounded(px(2.))
                         .bg(col(ColorToken::BarBg))
-                        .child(div().w(relative(0.6)).h_full().rounded(px(2.)).bg(col(ColorToken::Green))),
+                        .child(div().w(relative(0.6)).h_full().rounded(px(2.)).bg(col(ColorToken::Green)))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .w(relative(0.2))
+                                .h_full()
+                                .rounded_l(px(2.))
+                                .bg(col(ColorToken::Fable)),
+                        ),
                 ),
         )
 }
@@ -1937,6 +2565,31 @@ mod tests {
         assert!(std::fs::read_to_string(&paths.config_file).unwrap().contains("attention_anim = 30s"));
         click(cx, "pace-marker");
         assert!(std::fs::read_to_string(&paths.config_file).unwrap().contains("pace_marker = on"));
+        // A keycap opens its editor; a choice saves and closes it.
+        click(cx, "button-primary");
+        click(cx, "button-primary-key-3"); // Enter
+        assert!(std::fs::read_to_string(&paths.config_file).unwrap().contains("button_primary = enter"));
+        // (Test frames keep every debug bound ever drawn: check the state.)
+        let open = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.button_open);
+        assert_eq!(open(cx), None, "the editor closed");
+        click(cx, "button-secondary");
+        click(cx, "button-secondary-nothing");
+        assert!(std::fs::read_to_string(&paths.config_file).unwrap().contains("button_secondary = none"));
+        click(cx, "button-pwr");
+        click(cx, "button-pwr-media-4"); // Vol +
+        assert!(std::fs::read_to_string(&paths.config_file).unwrap().contains("button_pwr = volume-up"));
+        click(cx, "button-pwr");
+        click(cx, "button-pwr-brightness"); // its default
+        assert!(std::fs::read_to_string(&paths.config_file).unwrap().contains("button_pwr = brightness"));
+        // An open keycap closes again, and one editor is open at a time.
+        click(cx, "button-pwr");
+        assert_eq!(open(cx), Some(Button::Pwr));
+        click(cx, "button-pwr");
+        assert_eq!(open(cx), None);
+        click(cx, "button-primary");
+        click(cx, "button-secondary");
+        assert_eq!(open(cx), Some(Button::Secondary));
+        click(cx, "button-secondary");
         // A preset is one click; Custom opens the per-colour editor, starting
         // from the theme on screen. System theme comes first; Solarized sits
         // just before Solarized Dark and Light.
@@ -2055,6 +2708,113 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
     }
 
+    #[gpui::test]
+    fn keycaps_follow_the_board(cx: &mut TestAppContext) {
+        // Primary, secondary, PWR: BOOT + GPIO 18 + PWR; BOOT + PWR; none;
+        // BOOT is the PWR role (CYD, SenseCap); BOOT, PWR a hardware reset.
+        for (env, shown) in [
+            ("waveshare_amoled_216", [true, true, true]),
+            ("waveshare_amoled_18", [true, false, true]),
+            ("waveshare_lcd_2", [false, false, false]),
+            ("esp32_2432s028r", [false, false, true]),
+            ("sensecap_indicator_d1l", [false, false, true]),
+            ("waveshare_lcd_4", [true, false, false]),
+        ] {
+            let paths = home(env);
+            ipc::save_firmware_record(&paths, &FirmwareRecord { env: env.into(), ver: "2.3.3".into() }).unwrap();
+            let p = paths.clone();
+            let (_, cx) = cx.add_window_view(move |_, cx| SettingsView::with_usb(p, Page::Device, false, cx));
+            cx.simulate_resize(gpui::size(px(2400.), px(1600.)));
+            cx.run_until_parked();
+            for (b, shown) in Button::ALL.into_iter().zip(shown) {
+                assert_eq!(cx.debug_bounds(button_id(b)).is_some(), shown, "{env} {b:?}");
+            }
+            // The 2.16's keys sit as on the board: left, PWR, right.
+            if env == "waveshare_amoled_216" {
+                let [left, pwr, right] = [Button::Primary, Button::Pwr, Button::Secondary]
+                    .map(|b| cx.debug_bounds(button_id(b)).unwrap().left());
+                assert!(left < pwr && pwr < right);
+            }
+            let _ = std::fs::remove_dir_all(&paths.home);
+        }
+    }
+
+    #[gpui::test]
+    fn shortcuts_are_recorded_from_a_key_press(cx: &mut TestAppContext) {
+        let paths = home("record");
+        let p = paths.clone();
+        let (view, cx) = cx.add_window_view(move |_, cx| SettingsView::with_usb(p, Page::Device, false, cx));
+        cx.simulate_resize(gpui::size(px(2400.), px(1600.)));
+        let config = || std::fs::read_to_string(&paths.config_file).unwrap();
+        // Which editor is open and which button listens (test frames keep
+        // every debug bound ever drawn, so gone elements still have one).
+        let state = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| (v.button_open, v.recording));
+        // The shortcut field listens for the next key.
+        click(cx, "button-secondary");
+        click(cx, "button-secondary-shortcut");
+        assert_eq!(state(cx), (Some(Button::Secondary), Some(Button::Secondary)));
+        assert!(!config().contains("button_secondary"), "nothing saved before a key");
+        // A key the board can't type says so and keeps listening.
+        cx.simulate_keystrokes("ö");
+        assert!(config().lines().all(|l| !l.starts_with("button_secondary")));
+        assert!(cx.debug_bounds("button-secondary-error").is_some(), "the unmappable-key message");
+        assert_eq!(state(cx), (Some(Button::Secondary), Some(Button::Secondary)), "still listening");
+        cx.simulate_keystrokes("ctrl-shift-m");
+        cx.run_until_parked();
+        assert!(config().contains("button_secondary = ctrl+shift+m\n"), "{}", config());
+        // The editor stays open for its modifiers and hold.
+        assert_eq!(state(cx), (Some(Button::Secondary), None));
+        click(cx, "button-secondary-mod-4"); // Alt
+        assert!(config().contains("button_secondary = ctrl+shift+alt+m\n"), "{}", config());
+        click(cx, "button-secondary-hold");
+        assert!(config().contains("button_secondary = ctrl+shift+alt+m hold\n"), "{}", config());
+        // Re-recording keeps hold, and Escape is a key like any other.
+        click(cx, "button-secondary-record");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(config().contains("button_secondary = escape hold\n"), "{}", config());
+        // Cancel stops listening and leaves the shortcut.
+        click(cx, "button-secondary-record");
+        click(cx, "button-secondary-record");
+        cx.simulate_keystrokes("a");
+        assert!(config().contains("button_secondary = escape hold\n"), "{}", config());
+        // A shifted symbol is its key with Shift; PWR has no hold switch.
+        click(cx, "button-pwr");
+        click(cx, "button-pwr-record");
+        cx.simulate_keystrokes("ctrl-!");
+        cx.run_until_parked();
+        assert!(config().contains("button_pwr = ctrl+shift+1\n"), "{}", config());
+        assert!(cx.debug_bounds("button-pwr-hold").is_none());
+        // Picking a choice while listening drops the recording.
+        click(cx, "button-primary");
+        click(cx, "button-primary-record");
+        click(cx, "button-primary-media-0");
+        assert_eq!(state(cx), (None, None));
+        cx.simulate_keystrokes("b");
+        assert!(config().contains("button_primary = play-pause"), "{}", config());
+        // So does another setting, or another keycap.
+        click(cx, "button-primary");
+        click(cx, "button-primary-record");
+        click(cx, "pace-marker");
+        assert_eq!(state(cx), (Some(Button::Primary), None));
+        cx.simulate_keystrokes("b");
+        assert!(config().contains("button_primary = play-pause"), "{}", config());
+        click(cx, "button-primary-record");
+        click(cx, "liveliness-info-3"); // text: takes no focus, saves nothing
+        assert_eq!(state(cx), (Some(Button::Primary), None));
+        click(cx, "button-primary-record");
+        assert_eq!(state(cx), (Some(Button::Primary), Some(Button::Primary)));
+        click(cx, "button-secondary");
+        assert_eq!(state(cx), (Some(Button::Secondary), None));
+        cx.simulate_keystrokes("c");
+        assert!(config().contains("button_primary = play-pause"), "{}", config());
+        assert!(config().contains("button_secondary = escape hold\n"), "{}", config());
+        click(cx, "button-secondary-record");
+        cx.simulate_keystrokes("c");
+        assert!(config().contains("button_secondary = c hold\n"), "{}", config());
+        let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn stale_login_entry_is_offered_a_fix(cx: &mut TestAppContext) {
@@ -2102,6 +2862,42 @@ mod tests {
         click(cx, "alert-permission");
         let text = std::fs::read_to_string(&paths.config_file).unwrap();
         assert!(text.contains("alert_on = question, idle, elicitation"), "{text}");
+        let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
+    // Removing the account chosen for the device goes back to the latest
+    // active one; removing another keeps the choice.
+    #[gpui::test]
+    fn removing_the_chosen_account_clears_the_choice(cx: &mut TestAppContext) {
+        let paths = home("device-account");
+        let (a, b, c) = (paths.home.join("acct"), paths.home.join("acct2"), paths.home.join("acct3"));
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::create_dir_all(&c).unwrap();
+        let dirs = format!("config_dirs = {}, {}, {}\n", a.display(), b.display(), c.display());
+        std::fs::write(&paths.config_file, format!("{dirs}device_account = ~/acct2\n")).unwrap();
+        let p = paths.clone();
+        let (_view, cx) = cx.add_window_view(move |_, cx| SettingsView::with_usb(p, Page::Accounts, false, cx));
+        let config = || std::fs::read_to_string(&paths.config_file).unwrap();
+        click(cx, "rm-2");
+        assert!(config().contains("device_account = ~/acct2\n"), "{}", config());
+        click(cx, "rm-1");
+        assert!(!config().contains("device_account"), "{}", config());
+        let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
+    #[gpui::test]
+    fn removing_the_last_migrated_codex_folder_stops_monitoring_it(cx: &mut TestAppContext) {
+        let paths = home("remove-last-codex");
+        let codex = paths.home.join(".codex");
+        std::fs::create_dir_all(&codex).unwrap();
+        std::fs::write(codex.join("auth.json"), "{}").unwrap();
+        std::fs::write(&paths.config_file, "config_dirs = ~/.codex\nclaude_path = /legacy/codex-usage-cli\n").unwrap();
+        let p = paths.clone();
+        let (view, cx) = cx.add_window_view(move |_, cx| SettingsView::with_usb(p, Page::Accounts, false, cx));
+        view.read_with(cx, |v, _| assert_eq!(v.settings.codex_dirs.as_slice(), std::slice::from_ref(&codex)));
+        click(cx, "rm-0");
+        assert_eq!(Settings::load(&paths).unwrap().accounts().count(), 0);
+        assert!(codex.join("auth.json").is_file());
         let _ = std::fs::remove_dir_all(&paths.home);
     }
 

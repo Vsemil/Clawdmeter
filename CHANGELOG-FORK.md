@@ -1,7 +1,7 @@
 # What this fork changes
 
 A fork of [HermannBjorgvin/Clawdmeter](https://github.com/HermannBjorgvin/Clawdmeter)
-2.3.3 that turns the device into a desk-side usage monitor in Russian or
+that turns the device into a desk-side usage monitor in Russian or
 English. Verified on the Waveshare ESP32-S3-Touch-AMOLED-2.16 with the macOS
 app. Every payload key below is additive: upstream firmware ignores them, and
 this firmware behaves like upstream when the app doesn't send them.
@@ -40,10 +40,10 @@ this firmware behaves like upstream when the app doesn't send them.
 
 ## Limits
 
-- Codex on macOS and Linux can supply the meters from local session logs.
-  Set `config_dirs = ~/.codex` and set `claude_path` to the absolute path of
-  the executable `tools/codex-usage-cli`. The adapter reads the last recorded
-  quota and reset time. A plan with only a weekly quota uses the weekly card.
+- The native Codex account reads the weekly and five-hour limits from OpenAI.
+  A weekly-only plan uses the weekly card. See the [account setup and source
+  behavior](docs/user-guide.md#refresh-timing). Earlier fork builds used
+  `tools/codex-usage-cli` to read local session logs.
 - The model-scoped weekly limit (`f`/`fn`, e.g. Fable) at the right of the
   weekly card, read from the endpoint's `limits[]` entries.
 - The wall-clock reset time after the countdown, where it fits.

@@ -78,8 +78,10 @@ Continuity rules, as the code enforces them:
   the meters stay where they are at 40 % opacity (LVGL `opa`, which scales the
   draws and needs no layer buffer, so it's free on the C6) and the status line
   alternates "Stale…" (or "No data…" before the first payload) with
-  "Listening…". The corner Clawd stays in his seat. Shows and the screensaver
-  need live meters, so they wait.
+  "Listening…". On a 1-bit panel (`BoardCaps.mono_panel`, the e-paper) faded
+  text prints broken, so the meters keep full strength and the status line
+  holds "Stale" / "No data" without alternating. The corner Clawd stays in his
+  seat. Shows and the screensaver need live meters, so they wait.
 
 ## Beats
 
@@ -143,6 +145,11 @@ Small reactions on the meters, from `home` or `corner`:
   loop iteration as the chime.
   If he's out on a trip he hurries back for it; if he's in another room it
   waits up to 5 min for him to sit down. It outranks the wave.
+- **Codex accounts** (`pv:"codex"`, a trial): their numbers aren't
+  Claude's, so `signals` reports them as a replay. They never reach the slow
+  clock, the fresh-window joy and chime, or the rise that counts as you
+  being around, and the "window not started" quiet rule keeps the last
+  Claude payload's value. Hook fields in the same write still fire.
 
 ### A tap on the meters (the aquarium)
 
@@ -348,8 +355,10 @@ a board capability, with no NVS override, desktop setting, or serial toggle.
 - Attention: a held pointing frame (pointing frame 16) in the seat, and the
   message in the status line, truncated rather than scrolled. A tap dismisses
   it, as do `x` and the 2 min timeout.
-- The status line shows a fixed glyph and one word ("Connected", "No data",
-  "Waiting") and redraws only when the state changes.
+- The status line shows a fixed glyph and one word ("Connected", "Stale",
+  "No data", "Waiting") and redraws only when the state changes. On an e-paper
+  board each redraw is a partial refresh that blocks the loop, so the line
+  never changes on a timer.
 
 ## Boards without PSRAM (C6)
 
@@ -365,10 +374,12 @@ a board capability, with no NVS override, desktop setting, or serial toggle.
 
 ## Buttons
 
-- BOOT (Space) and SECONDARY (Shift+Tab): unchanged. They also count as
+- BOOT (default Space) and SECONDARY (default Shift+Tab; the app can remap
+  both, `k1`/`k2`): the director side is unchanged. They also count as
   engagement and wake the screensaver.
-- PWR short press: cycles brightness and counts as engagement (waking the
-  screensaver, face or calm dip). Hold to pair is unchanged.
+- PWR short press: runs its action (`k3`, default cycle brightness) and
+  counts as engagement (waking the screensaver, face or calm dip). Hold to
+  pair is unchanged.
 - Shows are earned rather than opened by a button or a tap.
 
 ## Tunables

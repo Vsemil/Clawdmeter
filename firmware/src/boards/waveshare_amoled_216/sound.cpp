@@ -1,8 +1,6 @@
 #include "../../hal/sound_hal.h"
 #include "board.h"
 
-#if BOARD_HAS_SOUND
-
 #include <Arduino.h>
 #include "../../chime.h"
 
@@ -32,5 +30,3 @@ void sound_hal_melody(uint8_t melody) { chime_play_melody(melody); }
 void sound_hal_set_level(uint8_t pct)       { chime_set_level(pct); }
 void sound_hal_tune(float gain, int volume) { chime_tune(gain, volume); }
 void sound_hal_tick(void)       { chime_tick(); }
-
-#endif  // BOARD_HAS_SOUND
