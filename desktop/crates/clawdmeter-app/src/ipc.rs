@@ -104,6 +104,9 @@ pub struct StatusSnapshot {
     pub claude: Option<String>,
     /// Last successful device write.
     pub last_write_at: Option<i64>,
+    /// Older window and MCP processes require this field. Run-wide mute was removed.
+    #[serde(default, alias = "beep_muted")]
+    pub chimes_muted: bool,
     /// Latest firmware release, when the update check found one.
     pub latest_firmware: Option<String>,
     /// Firmware the device last reported (flash or `info`).
@@ -197,6 +200,7 @@ impl StatusSnapshot {
             hooks: e.hooks,
             claude: s.claude.as_ref().map(|p| p.display().to_string()),
             last_write_at: s.last_write_at,
+            chimes_muted: false,
             latest_firmware: None,
             device_firmware: None,
             tray: format!("{:?}", tray_state(s, now)),
@@ -584,6 +588,8 @@ mod tests {
         assert_eq!(snap.tray_state(), TrayState::Connected);
         assert_eq!((snap.session_pct, snap.week_pct), (Some(3), Some(12)));
         write_status(&paths, &snap).unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&fs::read(status_file(&paths)).unwrap()).unwrap();
+        assert_eq!(wire["chimes_muted"].as_bool(), Some(false));
         let back = read_status(&paths).unwrap();
         assert_eq!(back, snap);
         assert!(back.alive(1_003));
