@@ -12,6 +12,8 @@ on:
   push:
     branches: [main]
     paths:
+      - ".github/workflows/release.yml"
+      - "tools/packaging/release-version"
       - "desktop/**"
       - "firmware/src/bit_art.h"
       - "firmware/src/splash_animations.h"

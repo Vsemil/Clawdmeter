@@ -44,10 +44,18 @@ Desktop reference images are in
 [desktop/docs/screenshots](../desktop/docs/screenshots/).
 
 The [release workflow](../.github/workflows/release.yml) accepts tags in the
-form `vMAJOR.MINOR.PATCH`, with an optional prerelease suffix. It builds
+form `vMAJOR.MINOR.PATCH`, with an optional suffix. It builds
 merged board images for address `0x0`, desktop archives, checksums, a
-firmware manifest for the app, and ESP Web Tools manifests. Tags with a
-hyphen publish prereleases, which the normal update check ignores.
+firmware manifest for the app, and ESP Web Tools manifests. The fork uses
+`-ru.N` and `-ru.bit.N` for stable releases. Tags containing `-alpha`, `-beta`
+or `-rc` publish prereleases, which the normal update check ignores.
+
+To check a full release before publishing, run **Actions → Release → Run
+workflow** with the proposed version. Changes to `tools/packaging/release-version`
+or the release workflow on `main` also build a preview. Download the `dist`
+artifact and check `SHA256SUMS`. Only pushing a version tag publishes a
+release. The tag always determines the published version. Put optional
+release notes in `docs/releases/<tag>.md`.
 
 The desktop can install firmware from the same SemVer major over USB or
 Bluetooth. The target version must match its release tag. An OTA-capable
@@ -61,12 +69,12 @@ stored profile need a separate list that older installers ignore.
 
 Through v2 the published catalog is `manifest.json`. From v3, release
 packaging names it `manifest-v3.json`, `manifest-v4.json`, and so on.
-Before the first v3 release, set `LEGACY_FIRMWARE_TAG` in the publish job
+Before the first v3 release, set `LEGACY_FIRMWARE_TAG` in the package job
 to the final dedicated 2.x tag. Also bump the development fallback in
 `clawdmeter-flash/src/release.rs` (`installer_version`) on a major change.
 
 Pre-2.9 desktops read only `manifest.json` on the latest release. The
-publish job carries that file and its verified firmware images forward
+package job carries that file and its verified firmware images forward
 from the pinned tag. It keeps their original filenames and version.
 The v2.9 app checks the release tag first and offers the desktop upgrade.
 Set `LEGACY_FIRMWARE_TAG` to `""` to stop including the legacy set.

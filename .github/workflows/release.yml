@@ -23,6 +23,12 @@ name: Release
 on:
   push:
     tags: ["v*"]
+    # Branch builds only exercise the packaging pipeline. GitHub ignores
+    # the path filter for tag pushes.
+    branches: [main]
+    paths:
+      - ".github/workflows/release.yml"
+      - "tools/packaging/release-version"
   workflow_dispatch:
     inputs:
       version:
@@ -39,8 +45,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Run steps read the tag from this variable instead of an inline expression.
-  TAG: ${{ inputs.version || github.ref_name }}
 
 jobs:
   envs:
@@ -49,16 +53,22 @@ jobs:
     outputs:
       matrix: ${{ steps.envs.outputs.matrix }}
       names: ${{ steps.envs.outputs.names }}
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Check the tag is a version
+      - name: Select and validate the version
+        id: version
+        env:
+          TAG: ${{ inputs.version || (github.ref_type == 'tag' && github.ref_name) || '' }}
         # The firmware, manifest.json and the app's update check all compare
         # this numerically; `v*` alone would also match e.g. `very-old`.
         run: |
+          if [[ -z "$TAG" ]]; then TAG=$(cat tools/packaging/release-version); fi
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
             echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH[-prerelease]"
             exit 1
           fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
       - id: envs
         run: |
           echo "matrix=$(python3 tools/ci/hardware_envs.py --matrix)" >> "$GITHUB_OUTPUT"
@@ -70,7 +80,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # Use the same version for compilation and PlatformIO metadata.
-      PLATFORMIO_BUILD_FLAGS: -DCLAWD_VERSION=\"${{ inputs.version || github.ref_name }}\"
+      TAG: ${{ needs.envs.outputs.tag }}
+      PLATFORMIO_BUILD_FLAGS: -DCLAWD_VERSION=\"${{ needs.envs.outputs.tag }}\"
     strategy:
       # One board's failure shouldn't hide the others'; publish needs all.
       fail-fast: false
@@ -95,6 +106,8 @@ jobs:
   desktop:
     name: Desktop ${{ matrix.name }}
     needs: envs   # only for the tag check
+    env:
+      TAG: ${{ needs.envs.outputs.tag }}
     runs-on: ${{ matrix.os }}
     strategy:
       # One platform's failure shouldn't hide the others'; publish needs all.
@@ -241,6 +254,8 @@ jobs:
     name: Verify and package release
     needs: [envs, firmware, desktop]
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.envs.outputs.tag }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -289,6 +304,14 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Read version-specific notes when available
+        id: notes
+        run: |
+          file="docs/releases/$GITHUB_REF_NAME.md"
+          if [[ -s "$file" ]]; then echo "path=$file" >> "$GITHUB_OUTPUT"; fi
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: dist
@@ -297,7 +320,8 @@ jobs:
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: dist/*
-          generate_release_notes: true
+          body_path: ${{ steps.notes.outputs.path }}
+          generate_release_notes: ${{ !steps.notes.outputs.path }}
           prerelease: ${{ env.PRERELEASE }}
           make_latest: ${{ env.PRERELEASE == 'true' && 'false' || 'true' }}
           fail_on_unmatched_files: true
