@@ -43,6 +43,13 @@ uint32_t theme_hex(ThemeColor c);
 // Replace the live palette; true when any colour changed.
 bool theme_palette_set(const uint32_t p[TH_COUNT]);
 
+// Colours of the ordinary status line. Local to the display, outside `th`.
+struct StatusColors {
+    uint32_t text;
+    uint32_t spinner;
+};
+StatusColors theme_status_colors(bool bit, bool mono);
+
 uint16_t theme_rgb565(uint32_t rgb);
 
 // The Fable overlay's colour (payload `fc`, fable.h): not a `th` token, so

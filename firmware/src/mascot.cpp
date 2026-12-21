@@ -1,4 +1,8 @@
 #include "mascot.h"
+#include "bit_sprite.h"
+#include "idle.h"
+#include "signals.h"
+#include "ui.h"
 #include "clawd_anim.h"
 #include "clawd_policy.h"
 #include "splash_geometry.h"
@@ -63,6 +67,23 @@ static uint8_t  big_act = 0;           // which of attn_acts plays (attention, e
 // The two acts attention alternates: the alert kind's pair (mascot_attention_acts).
 static const char* attn_acts[2] = { "waving", "pointing" };
 static ClawdRng rng;
+static bit::Pose drawn_pose = bit::Pose::Idle;
+
+static bit::Pose seat_pose(uint32_t now) {
+    // A new activity starts at the beginning of its clip, even on an
+    // account that has been sitting here for hours.
+    const bool live = ui_meters_live();
+    const bool busy = signals_activity_at(now) > 0;
+    const bool full = signals_bit_at_limit();
+    const bool animate = !minimal && clawd_tuning().idle_acts;
+    static int previous = -1;
+    const int state = !live ? 0 : full ? 1 : !animate ? 2 : busy ? 3 : 4;
+    if (previous != state) {
+        seated_since = now;
+        previous = state;
+    }
+    return bit::seated(now - seated_since, live, busy, full, animate);
+}
 
 // Per mood group: how long he sits between acts and which acts he picks.
 // "lurking" = the walk-off / full-size lurk / walk-back trip.
@@ -92,16 +113,30 @@ static void render(const ClawdAnim* a, uint16_t f, bool mirror, lv_image_dsc_t* 
     const int w = a->w * c, h = a->h * c;
     uint16_t* color = (uint16_t*)b;
     uint8_t*  alpha = b + (size_t)w * h * 2;
-    const uint8_t* src = clawd_frame(a, f);
-    for (int gy = 0; gy < a->h; gy++) {
-        for (int gx = 0; gx < a->w; gx++) {
-            uint8_t code = src[gy * a->w + (mirror ? a->w - 1 - gx : gx)];
-            uint16_t col = (code && code < CLAWD_PALETTE_SIZE) ? a->palette[code] : 0;
-            uint8_t  al  = code ? 255 : 0;
-            for (int dy = 0; dy < c; dy++) {
-                uint16_t* cp = &color[(gy * c + dy) * w + gx * c];
-                uint8_t*  ap = &alpha[(gy * c + dy) * w + gx * c];
-                for (int dx = 0; dx < c; dx++) { cp[dx] = col; ap[dx] = al; }
+    if (signals_show_bit()) {
+        bit::Frame pose;
+        if (mode == M_SEATED) {
+            drawn_pose = seat_pose(millis());
+            pose = {drawn_pose, 0};
+        } else {
+            pose = bit::act(a->name, f, attn);
+        }
+        if (a->w > bit::W || a->h > bit::H) memset(alpha, 0, (size_t)w * h);
+        const int left = mode == M_LURK ? 0 : (a->w - bit::W) * c / 2;
+        const int top = h - (bit::H + pose.lift) * c;
+        bit::draw({color, alpha, w, h}, left, top < 0 ? 0 : top, c, pose.pose, mirror);
+    } else {
+        const uint8_t* src = clawd_frame(a, f);
+        for (int gy = 0; gy < a->h; gy++) {
+            for (int gx = 0; gx < a->w; gx++) {
+                uint8_t code = src[gy * a->w + (mirror ? a->w - 1 - gx : gx)];
+                uint16_t col = (code && code < CLAWD_PALETTE_SIZE) ? a->palette[code] : 0;
+                uint8_t  al  = code ? 255 : 0;
+                for (int dy = 0; dy < c; dy++) {
+                    uint16_t* cp = &color[(gy * c + dy) * w + gx * c];
+                    uint8_t*  ap = &alpha[(gy * c + dy) * w + gx * c];
+                    for (int dx = 0; dx < c; dx++) { cp[dx] = col; ap[dx] = al; }
+                }
             }
         }
     }
@@ -468,6 +503,14 @@ void mascot_attention(bool on, bool to_seat) {
 
 // ─── Tick ────────────────────────────────────────────────────────────────────
 static void seated_tick(uint32_t now) {
+    if (signals_show_bit()) {
+        if (idle_is_asleep()) return;
+        const auto pose = seat_pose(now);
+        if (drawn_pose != pose) draw_corner();
+        // Bit's small scenes stay in the seat. A random trip across
+        // the header would cover the clock and power indicator.
+        return;
+    }
     if (!autonomy || minimal || now - seated_since < idle_gap) return;
     int g = usage_rate_group();
     if (g < 0 || g > 3) g = 0;
@@ -520,7 +563,7 @@ void mascot_tick(void) {
         if (mode == M_LURK) {                          // back in from the right
             show(big_img, false);
             if (stay_away) { stay_away = false; hurry = false; mode = M_AWAY; return; }
-            x = off_right_x();
+            x = signals_show_bit() ? off_left_x() : off_right_x();
             walk_to(slot_x, hurry ? HURRY_PCT : 100, AFTER_SEAT);
             hurry = false;
             return;

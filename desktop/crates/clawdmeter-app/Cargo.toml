@@ -26,6 +26,8 @@ serde_json.workspace = true
 serde.workspace = true
 futures.workspace = true
 gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
+# Already in the tree through GPUI. Reuse its native image buffers for Bit.
+image = { version = "0.25", default-features = false }
 # The desktop chime: a synthesized ding through the default output (ALSA on
 # Linux). Playback only, no decoders.
 rodio = { version = "0.23", default-features = false, features = ["playback"] }

@@ -1,4 +1,5 @@
 #include "face.h"
+#include "signals.h"
 #include "clawd_policy.h"
 #include "theme.h"
 #include "perf.h"
@@ -21,14 +22,15 @@
 #define BLINK_GAP  140
 #define GLANCE_MS  280
 
-#define COL_FACE   theme_color(TH_CLAWD)      // Clawd orange by default
-#define COL_EYE    theme_color(TH_EYE)
+#define COL_FACE   (signals_show_bit() ? lv_color_hex(0x9966fa) : theme_color(TH_CLAWD))
+#define COL_EYE    (signals_show_bit() ? lv_color_hex(0x110c1e) : theme_color(TH_EYE))
 
 static Field     field;      // the body + arms: redraws only what changes
 static lv_obj_t* root = NULL; // == field.obj: full screen, never moves; the eyes are its children
 static lv_obj_t* eye_box[2];
 static lv_obj_t* eye_open[2];
 static lv_obj_t* squint[2][9];
+static lv_obj_t* stitch = NULL;
 
 static int W = 480, H = 480, mind = 480;
 static int eye_cx[2];        // eye centre x, px
@@ -149,15 +151,16 @@ static void apply_eyes(void) {
     face_eye_offsets(glance_cur, &dl, &dr);
     const int dx[2] = { dl, dr };
     const int st = pose.stretch;
-    int h = eye_h0 * (1000 + st) / 1000;
-    int w = eye_w0 * 1000 / (1000 + st);
+    const bool rounded = signals_show_bit();
+    int h = (rounded ? S(96) : eye_h0) * (1000 + st) / 1000;
+    int w = (rounded ? S(66) : eye_w0) * 1000 / (1000 + st);
     h += h & 1; w += w & 1;
     for (int e = 0; e < 2; e++) {
         const int cx = eye_cx[e] + dx[e];
         const int cy = pose.y + eye_top + eye_h0 / 2 + pose.eye_dy;
         EyeBox& b = eye_next[e];
         if (squinting) { b.x = cx - S(30); b.y = cy - eye_h0 / 2; b.w = box_w0; b.h = box_h0; b.ew = eye_w0; b.eh = eye_h0; b.solid = false; }
-        else           { b.x = cx - w / 2; b.y = cy - h / 2;      b.w = w;      b.h = h;      b.ew = w;      b.eh = h;      b.solid = true; }
+        else           { b.x = cx - w / 2; b.y = cy - h / 2;      b.w = w;      b.h = h;      b.ew = w;      b.eh = h;      b.solid = !rounded; }
     }
     bool changed = false, quiet = true;
     for (int e = 0; e < 2; e++) {
@@ -181,11 +184,17 @@ static void apply_eyes(void) {
     eye_last[1] = eye_next[1];
 }
 
+static void place_stitch(void) {
+    if (stitch && signals_show_bit())
+        lv_obj_set_y(stitch, pose.y + eye_top + pose.eye_dy - S(76));
+}
+
 static void apply_pose(void) {
     FieldShape s;
     shape_of(&pose, &s);
     field_set_shape(&field, &s);
     apply_eyes();
+    place_stitch();
 }
 
 static void place_eyes(int g) {
@@ -367,7 +376,30 @@ void face_blink(bool twice) {
 void face_apply_theme(void) {
     if (!root) return;
     field.color = COL_FACE;
+    if (signals_show_bit() && !stitch) {
+        stitch = lv_obj_create(root);
+        lv_obj_remove_style_all(stitch);
+        lv_obj_clear_flag(stitch, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(stitch, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(stitch, S(74), S(74));
+        lv_obj_set_x(stitch, W / 2 - S(177));
+        for (int i = 0; i < 2; ++i) {
+            auto* thread = rect(stitch, S(4), S(26), S(66), S(22), lv_color_hex(0x78ffd7));
+            lv_obj_set_style_radius(thread, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_transform_pivot_x(thread, S(33), 0);
+            lv_obj_set_style_transform_pivot_y(thread, S(11), 0);
+            lv_obj_set_style_transform_rotation(thread, i ? 320 : -580, 0);
+        }
+    }
+    if (stitch) {
+        if (signals_show_bit()) {
+            place_stitch();
+            lv_obj_clear_flag(stitch, LV_OBJ_FLAG_HIDDEN);
+        } else lv_obj_add_flag(stitch, LV_OBJ_FLAG_HIDDEN);
+    }
+    apply_eyes();
     for (int e = 0; e < 2; e++) {
+        lv_obj_set_style_radius(eye_open[e], signals_show_bit() ? LV_RADIUS_CIRCLE : 0, 0);
         lv_obj_set_style_bg_color(eye_open[e], COL_EYE, 0);
         for (lv_obj_t* o : squint[e]) if (o) lv_obj_set_style_bg_color(o, COL_EYE, 0);
     }

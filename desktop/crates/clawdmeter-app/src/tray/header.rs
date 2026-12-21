@@ -2,6 +2,7 @@
 //! words and numbers (the link, the account, a meter per usage window). Pure,
 //! so it's tested on every OS; `mac_menu` draws it.
 
+use crate::art::Portrait;
 use crate::i18n::{tr, trf};
 
 use super::pace::{self, Level, SESSION_WINDOW_SECS, WEEK_WINDOW_SECS};
@@ -60,6 +61,8 @@ pub const RESET_CHIPS: usize = 4;
 /// The header's content.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Header {
+    /// Account character and expression, including stale data and limits.
+    pub portrait: Portrait,
     /// The link and data state, as the Overview words it ("Connected").
     pub title: &'static str,
     /// The account's folder, or what to do about missing data.
@@ -167,6 +170,7 @@ impl Header {
             }
         }
         Header {
+            portrait: Portrait::for_status(s),
             title: state_title(s),
             detail,
             age,
@@ -258,6 +262,7 @@ mod tests {
     #[test]
     fn session_and_weekly_like_the_device() {
         let h = Header::new(&snap(), Path::new("/home/u"), false, false, RefreshState::Ready, NOW);
+        assert_eq!(h.portrait, Portrait::Clawd);
         assert_eq!((h.detail.as_str(), h.age.as_deref()), ("~/.claude", Some("updated 6 min ago")));
         let [s, w] = h.meters.as_slice() else { panic!("two meters") };
         assert_eq!((s.label, s.value.as_str(), s.reset.as_str()), ("Session", "34%", "Resets in 2h 56m"));
@@ -409,6 +414,7 @@ mod tests {
             ..snap()
         };
         let h = Header::new(&week, Path::new("/home/u"), true, false, RefreshState::Ready, NOW);
+        assert!(matches!(h.portrait, Portrait::Bit(_)));
         let [m] = h.meters.as_slice() else { panic!("one meter") };
         assert_eq!((m.label, m.value.as_str(), m.fill), ("Codex", "90%", None), "neutral, never the tone colours");
         assert!(m.pace.is_some(), "the device draws the pace marker on Codex bars too");

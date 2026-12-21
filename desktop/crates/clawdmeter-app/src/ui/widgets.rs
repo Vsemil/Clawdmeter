@@ -13,7 +13,7 @@ use gpui::{
 };
 
 use super::theme::{Theme, FONT_BODY, FONT_DISPLAY, FONT_MONO, R_ITEM, R_M, R_PILL, R_S};
-use crate::art::{cell_rgb, idle_cell, IDLE_H, IDLE_W};
+use crate::art::{cell_rgb, idle_cell, Portrait, IDLE_H, IDLE_W};
 
 type Handler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
@@ -966,6 +966,18 @@ pub fn clawd(cell: f32) -> impl IntoElement {
         )
         .size_full(),
     )
+}
+
+/// The character in the Overview header.
+pub fn portrait(cell: f32, face: Portrait) -> AnyElement {
+    match face {
+        Portrait::Clawd => clawd(cell).into_any_element(),
+        Portrait::Bit(pose) => gpui::img(pose.render())
+            .flex_shrink_0()
+            .w(px(cell * IDLE_W as f32))
+            .h(px(cell * IDLE_H as f32))
+            .into_any_element(),
+    }
 }
 
 #[cfg(test)]

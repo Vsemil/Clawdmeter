@@ -1,5 +1,5 @@
 //! The macOS tray menu's panel: the device's home screen drawn in AppKit
-//! (Clawd, the link, a meter per usage window with the Overview's Fable strip
+//! (the mascot, the link, a meter per usage window with the Overview's Fable strip
 //! in the weekly bar, the reset countdowns, and a
 //! weekly-only Codex plan's reset credits as the device's Resets card), with
 //! the Overview's reload button in its corner (the menu stays open while it
@@ -39,7 +39,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSArray, NSData, NSPoint, NSRect, NSSize, NSString};
 
 use super::header::{Header, Resets, RESET_CHIPS};
-use crate::art::{cell_rgb, idle_cell, IDLE_H, IDLE_W};
+use crate::art::{Portrait, IDLE_H, IDLE_W};
 use crate::ui::overview::RefreshState;
 use crate::ui::theme::Theme;
 use crate::ui::widgets::Tone;
@@ -350,6 +350,7 @@ struct ResetViews {
 
 /// The panel's two items (body and footer) and the views it updates.
 pub struct MenuHeader {
+    portrait: Retained<NSImageView>,
     item: Retained<NSMenuItem>,
     view: Retained<HeaderView>,
     /// The footer's item, last in the menu, and its view (its buttons'
@@ -491,27 +492,11 @@ fn icon_image_at(name: &str, size: f64) -> Option<Retained<NSImage>> {
     Some(image)
 }
 
-/// The idle Clawd at 2x as an image `CLAWD_W` x `CLAWD_H` points: whole
-/// pixels per cell, as published (the art module's sprite).
-fn clawd_image() -> Option<Retained<NSImage>> {
+/// The current character at twice the panel's point resolution.
+fn portrait_image(portrait: Portrait) -> Option<Retained<NSImage>> {
     let k = (CELL * 2.0) as usize;
     let (w, h) = (IDLE_W * k, IDLE_H * k);
-    let mut rgba = vec![0u8; w * h * 4];
-    for r in 0..IDLE_H {
-        for c in 0..IDLE_W {
-            let v = idle_cell(c, r);
-            if v == 0 {
-                continue;
-            }
-            let rgb = cell_rgb(v);
-            for y in r * k..(r + 1) * k {
-                for x in c * k..(c + 1) * k {
-                    let i = (y * w + x) * 4;
-                    rgba[i..i + 4].copy_from_slice(&[(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, 0xff]);
-                }
-            }
-        }
-    }
+    let rgba = portrait.rgba(w, h);
     image_from_rgba(&rgba, w, h, NSSize::new(CLAWD_W, CLAWD_H))
 }
 
@@ -550,11 +535,9 @@ impl MenuHeader {
         let secondary = NSColor::secondaryLabelColor();
         let small = NSFont::monospacedDigitSystemFontOfSize_weight(11.0, regular);
 
-        if let Some(image) = clawd_image() {
-            let clawd = NSImageView::imageViewWithImage(&image, mtm);
-            clawd.setFrame(rect(PAD, 10.0, CLAWD_W, CLAWD_H));
-            view.addSubview(&clawd);
-        }
+        let portrait = NSImageView::new(mtm);
+        portrait.setFrame(rect(PAD, 10.0, CLAWD_W, CLAWD_H));
+        view.addSubview(&portrait);
         let title = label(mtm, &NSFont::systemFontOfSize_weight(13.0, semibold), &primary);
         // The title leaves the corner to the reload button.
         title.setFrame(rect(TEXT_X, 10.0, W - ICON_INSET - ICON - (HIT - ICON) / 2.0 - 6.0 - TEXT_X, 17.0));
@@ -676,6 +659,7 @@ impl MenuHeader {
         foot_item.setView(Some(&foot_view));
         menu.addItem(&foot_item);
         MenuHeader {
+            portrait,
             item,
             view,
             foot_item,
@@ -704,6 +688,9 @@ impl MenuHeader {
         let dark = is_dark(&self.view);
         if self.shown.as_ref().is_some_and(|(s, d)| s == h && *d == dark) {
             return;
+        }
+        if self.shown.as_ref().is_none_or(|(s, _)| s.portrait != h.portrait) {
+            self.portrait.setImage(portrait_image(h.portrait).as_deref());
         }
         self.title.setStringValue(&NSString::from_str(h.title));
         let checking = h.refresh == RefreshState::Checking;

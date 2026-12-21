@@ -32,7 +32,7 @@ use tray_icon::menu::MenuItem;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use crate::art::{tray_icon_rgba, TrayState};
+use crate::art::{tray_icon_rgba, Portrait, TrayState};
 use crate::daemon::{self, Command, DaemonHandle};
 use crate::i18n::{tr, trf};
 use crate::ipc::{self, AppCommand, StatusSnapshot};
@@ -498,7 +498,8 @@ impl Items {
         offer: Option<&Update>,
         now: i64,
     ) {
-        let label = if snap.link == "no_adapter" { tr("Bluetooth unavailable") } else { snap.tray_state().label() };
+        let label =
+            if snap.link == "no_adapter" { tr("Bluetooth unavailable") } else { snap.tray_state().label(snap.codex) };
         self.status.set_text(format!("Clawdmeter · {label}"));
         let account = snap.account.as_deref().map(|a| crate::tilde(a, &paths.home));
         self.account.set_text(match (account, snap.age(now)) {
@@ -653,8 +654,8 @@ fn display_version(v: &str) -> String {
     }
 }
 
-fn icon_for(state: TrayState) -> Option<Icon> {
-    Icon::from_rgba(tray_icon_rgba(state, 32), 32, 32).ok()
+fn icon_for(state: TrayState, portrait: Portrait) -> Option<Icon> {
+    Icon::from_rgba(tray_icon_rgba(state, 32, portrait), 32, 32).ok()
 }
 
 /// The session and weekly meters' names. A Codex account's main meter (its
@@ -668,7 +669,7 @@ fn meter_labels(snap: &StatusSnapshot) -> (&'static str, &'static str) {
 }
 
 fn tooltip(snap: &StatusSnapshot) -> String {
-    let mut t = format!("Clawdmeter · {}", snap.tray_state().label());
+    let mut t = format!("Clawdmeter · {}", snap.tray_state().label(snap.codex));
     let (session, weekly) = meter_labels(snap);
     match (snap.session_pct, snap.week_pct) {
         (Some(s), _) if snap.spend => t.push_str(&trf(" · Spend {}%", &[&s])),
@@ -686,7 +687,7 @@ struct TrayApp {
     items: Option<Items>,
     tray: Option<TrayIcon>,
     use_tray: bool,
-    shown_state: Option<TrayState>,
+    shown_state: Option<(TrayState, Portrait)>,
     /// The text beside the menu bar icon now (macOS).
     shown_title: Option<String>,
     /// The update the menu offers now ([`update_offer`]).
@@ -992,11 +993,12 @@ impl TrayApp {
         // Status out: tray + file.
         let snap = self.snapshot(now);
         let state = snap.tray_state();
-        if self.shown_state != Some(state) {
+        let portrait = Portrait::for_status(&snap);
+        if self.shown_state != Some((state, portrait)) {
             if let Some(t) = &self.tray {
-                let _ = t.set_icon(icon_for(state));
+                let _ = t.set_icon(icon_for(state, portrait));
             }
-            self.shown_state = Some(state);
+            self.shown_state = Some((state, portrait));
         }
         // Only macOS draws a title beside the icon: Windows has none, and a
         // StatusNotifierItem's title is the app's name in KDE's tray settings.
@@ -1092,13 +1094,13 @@ impl TrayApp {
             .with_id("clawdmeter")
             .with_menu(Box::new(items.menu.clone()))
             .with_tooltip("Clawdmeter")
-            .with_icon(icon_for(TrayState::Searching).expect("icon"))
+            .with_icon(icon_for(TrayState::Searching, Portrait::Clawd).expect("icon"))
             .build();
         match built {
             Ok(t) => {
                 self.tray = Some(t);
                 self.items = Some(items);
-                self.shown_state = Some(TrayState::Searching);
+                self.shown_state = Some((TrayState::Searching, Portrait::Clawd));
             }
             Err(e) => {
                 log::error!("tray icon unavailable ({e}); showing the window instead");

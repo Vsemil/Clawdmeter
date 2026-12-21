@@ -10,6 +10,7 @@
 #include "ble.h"
 #include "performer.h"
 #include "mascot.h"
+#include "face.h"
 #include "clawd_director.h"
 #include "usage_rate.h"
 #include "signals.h"
@@ -740,6 +741,7 @@ void loop() {
             apply_sound_level();
             // Fast + slow clock bookkeeping: rate sample (replays skipped),
             // hook activity lift, event dedupe. See signals.h.
+            const bool was_bit = signals_show_bit();
             const SignalsUpdate sig = signals_ingest(&usage);
             // The account on the device; another one (a button, the app's
             // choice, its most recent account changing) is named for a moment.
@@ -780,6 +782,12 @@ void loop() {
             if (usage.has_theme) theme_set(usage.theme);
             if (usage.has_fable_color) fable_color_set(usage.fable_color);
             ui_update(&usage);
+            if (was_bit != signals_show_bit()) {
+                // Change only the art. An alert, walk or tap may still be in progress.
+                mascot_repaint();
+                performer_repaint();
+                face_apply_theme();
+            }
             ota_on_payload();   // a freshly updated image can be kept (ota.h)
             // A prompt (or you're back after a gap): you're at the computer,
             // so a dimmed or dark panel wakes before Clawd notices you. A

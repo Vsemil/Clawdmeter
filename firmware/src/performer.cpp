@@ -1,4 +1,6 @@
 #include "performer.h"
+#include "bit_sprite.h"
+#include "signals.h"
 #include "clawd_anim.h"
 #include "clawd_policy.h"
 #include "field.h"
@@ -69,6 +71,9 @@ static bool     loop_release = false;
 // scenes
 static uint32_t loop_hold_ms = 6000;
 static uint32_t loop_entered = 0;
+static uint32_t scene_started = 0;
+static uint32_t scene_tick = 0;
+static bit::Frame scene_pose = {bit::Pose::Count, 0};
 static const char* last_show = NULL;         // never the same act twice running,
 static const char* last_calm = NULL;         //   tracked per kind of scene
 // walker scenes: stand → right edge → off left → home
@@ -124,12 +129,21 @@ static void set_hidden(void* on) {
     else    lv_obj_clear_flag(img, LV_OBJ_FLAG_HIDDEN);
 }
 
-static void render_cells(const uint8_t* cells, const uint16_t* palette) {
+static void render_cells(const uint8_t* cells, const uint16_t* palette, const bit::Frame* pose = NULL) {
     if (!buf || !img) return;
+    // Mark the footprint in the existing dirty-cell map. This lets both
+    // characters clear each other's pixels on a mid-scene account switch.
+    const int left = pose ? home_ax(stand_anim) + dx : 0;
+    const int top = pose ? ANCHOR_Y + CLAWD_ART_H - bit::H - pose->lift : 0;
+    if (pose && top >= 0 && top + bit::H <= GRID) {
+        for (int y = top; y < top + bit::H; ++y)
+            for (int x = left; x < left + bit::W; ++x)
+                if (x >= 0 && x < cols) stage_cells[y * cols + x] = 1;
+    }
     bool any = false;
     for (int i = 0; i < GRID * cols; i++) if (cells[i]) { any = true; break; }
 
-    const bool repaint_all = palette != drawn_palette;
+    const bool repaint_all = pose || palette != drawn_palette;
     int gx0 = cols, gy0 = GRID, gx1 = -1, gy1 = -1;
     uint16_t* color = (uint16_t*)buf;
     uint8_t*  alpha = buf + (size_t)buf_w * dim * 2;
@@ -143,7 +157,7 @@ static void render_cells(const uint8_t* cells, const uint16_t* palette) {
             if (gy < gy0) gy0 = gy;
             if (gy > gy1) gy1 = gy;
             const uint16_t c = (code && palette && code < CLAWD_PALETTE_SIZE) ? palette[code] : 0;
-            const uint8_t  a = code ? 255 : 0;
+            const uint8_t  a = code && !pose ? 255 : 0;
             for (int d = 0; d < cell; d++) {
                 const size_t row = (size_t)(gy * cell + d) * buf_w + gx * cell;
                 for (int i = 0; i < cell; i++) color[row + i] = c;
@@ -151,6 +165,8 @@ static void render_cells(const uint8_t* cells, const uint16_t* palette) {
             }
         }
     }
+    if (pose && any)
+        bit::draw({color, alpha, buf_w, dim}, left * cell, top * cell, cell, pose->pose, facing < 0);
     memcpy(drawn_cells, cells, (size_t)GRID * cols);
     drawn_palette = palette;
     cells_any = any;
@@ -179,6 +195,18 @@ static void render_cells(const uint8_t* cells, const uint16_t* palette) {
 // Draw whatever the performer currently is.
 static void redraw(void) {
     if (pst == P_OFF || !cur) { render_cells(compose(NULL, 0, 0, false), NULL); return; }
+    if (signals_show_bit()) {
+        auto pose = bit::act(cur->name, frame, false);
+        if (pst == P_SCENE) {
+            const uint32_t elapsed = millis() - scene_started;
+            scene_tick = elapsed / 100;
+            pose = bit::scene(cur->name, elapsed);
+            if (pose.pose == scene_pose.pose && pose.lift == scene_pose.lift) return;
+            scene_pose = pose;
+        }
+        render_cells(compose(NULL, 0, 0, false), NULL, &pose);
+        return;
+    }
     int ax = home_ax(cur) + dx;
     if (pst == P_SCENE && dx == 0) {
         // Edge snap: art touching its canvas's left/right edge was designed to
@@ -284,6 +312,8 @@ static void scene_start(const ClawdAnim* a, uint32_t hold) {
     cur = a;
     frame = 0;
     frame_started = millis();
+    scene_started = frame_started;
+    scene_pose.pose = bit::Pose::Count;
     in_loop = false;
     loop_release = false;
     redraw();
@@ -412,6 +442,7 @@ bool performer_visible(void) { return cells_any; }
 
 void performer_repaint(void) {
     drawn_palette = NULL;   // every cell repaints in the recoloured palette
+    scene_pose.pose = bit::Pose::Count;
     redraw();
 }
 
@@ -478,7 +509,12 @@ void performer_tick(void) {
         break;
     case P_SCENE: {
         if (in_loop && !loop_release && now - loop_entered >= loop_hold_ms) loop_release = true;
-        if (now - frame_started < cur->holds[frame]) break;
+        // Keep the director's scene length, including long holds, while
+        // giving Bit a chance to move in the middle of those holds.
+        if (now - frame_started < cur->holds[frame]) {
+            if (signals_show_bit() && (now - scene_started) / 100 != scene_tick) redraw();
+            break;
+        }
         frame_started = now;
         const bool from_loop = in_loop;
         uint16_t next = frame + 1;
@@ -487,7 +523,7 @@ void performer_tick(void) {
         frame = next;
         in_loop = frame >= cur->loop_start && frame <= cur->loop_end;
         if (in_loop && !from_loop) loop_entered = now;
-        redraw();
+        if (!signals_show_bit() || (now - scene_started) / 100 != scene_tick) redraw();
         break;
     }
     default:

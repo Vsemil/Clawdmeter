@@ -3,9 +3,11 @@
 //   pio test -d firmware -e native -f test_signals
 #include <unity.h>
 #include <stdint.h>
+#include <string.h>
 #include "payload.h"
 #include "signals.h"
 #include "usage_rate.h"
+#include "bit_sprite.h"
 
 static const uint32_t MIN = 60UL * 1000UL;
 
@@ -220,6 +222,109 @@ static void test_codex_numbers_never_reach_clawd(void) {
     TEST_ASSERT_TRUE(signals_ingest_at(&fresh, 4 * MIN).session_reset);
 }
 
+static void test_character_follows_last_good_provider(void) {
+    TEST_ASSERT_FALSE(signals_show_bit());
+    UsageData week = parse("{\"pv\":\"codex\",\"s\":0,\"w\":100,\"acct\":\"week\",\"rp\":1,\"ok\":true}");
+    SignalsUpdate u = signals_ingest_at(&week, MIN);
+    TEST_ASSERT_TRUE(signals_show_bit());
+    TEST_ASSERT_TRUE(signals_bit_at_limit());
+    TEST_ASSERT_FALSE(u.session_reset);
+    TEST_ASSERT_EQUAL_INT(0, u.limit_crossed);
+
+    UsageData missed = parse("{\"ok\":false}");
+    signals_ingest_at(&missed, 2 * MIN);
+    TEST_ASSERT_TRUE(signals_show_bit());
+    TEST_ASSERT_TRUE(signals_bit_at_limit());
+    UsageData five = parse("{\"pv\":\"codex\",\"s\":99,\"w\":48,\"ok\":true}");
+    signals_ingest_at(&five, 3 * MIN);
+    TEST_ASSERT_FALSE(signals_bit_at_limit());
+    five.session_pct = 100;
+    signals_ingest_at(&five, 4 * MIN);
+    TEST_ASSERT_TRUE(signals_bit_at_limit());
+    UsageData claude = parse("{\"s\":100,\"w\":100,\"ok\":true}");
+    signals_ingest_at(&claude, 5 * MIN);
+    TEST_ASSERT_FALSE(signals_show_bit());
+    TEST_ASSERT_FALSE(signals_bit_at_limit());
+}
+
+static void test_bit_expressions_and_motion(void) {
+    using bit::Pose;
+    TEST_ASSERT_TRUE(bit::seated(0, false, true, true, true) == Pose::Sleep);
+    TEST_ASSERT_TRUE(bit::seated(0, true, true, true, true) == Pose::Limit);
+    TEST_ASSERT_TRUE(bit::seated(0, true, true, false, false) == Pose::Idle);
+    TEST_ASSERT_TRUE(bit::seated(0, true, true, false, true) == Pose::Think);
+    TEST_ASSERT_TRUE(bit::seated(400, true, true, false, true) == Pose::Busy);
+    TEST_ASSERT_TRUE(bit::seated(1500, true, false, false, true) == Pose::Blink);
+    TEST_ASSERT_TRUE(bit::seated(2800, true, false, false, true) == Pose::Spot);
+    TEST_ASSERT_TRUE(bit::seated(3400, true, false, false, true) == Pose::Catch);
+    TEST_ASSERT_TRUE(bit::seated(4000, true, false, false, true) == Pose::Stars);
+    TEST_ASSERT_TRUE(bit::act("pointing", 0, true).pose == Pose::Alert);
+    TEST_ASSERT_TRUE(bit::act("jumping happy", 6, false).pose == Pose::Joy);
+    TEST_ASSERT_EQUAL_INT(0, bit::act("jumping happy", 13, false).lift);
+}
+
+static void test_bit_status_priority_and_stories(void) {
+    using bit::Pose;
+    bool rest[(int)Pose::Count] = {}, work[(int)Pose::Count] = {}, stage[(int)Pose::Count] = {};
+    for (uint32_t t = 0; t < 32000; t += 100) {
+        rest[(int)bit::seated(t, true, false, false, true)] = true;
+        work[(int)bit::seated(t, true, true, false, true)] = true;
+        stage[(int)bit::scene("laptop", t).pose] = true;
+        TEST_ASSERT_TRUE(bit::seated(t, true, true, true, true) == Pose::Limit);
+        TEST_ASSERT_TRUE(bit::seated(t, false, true, true, false) == Pose::Sleep);
+        TEST_ASSERT_TRUE(bit::seated(t, true, true, false, false) == Pose::Idle);
+        const Pose asleep = bit::seated(t, false, true, false, true);
+        TEST_ASSERT_TRUE(asleep == Pose::Sleep || asleep == Pose::Bubble ||
+                         asleep == Pose::Breathe || asleep == Pose::Dream);
+    }
+    TEST_ASSERT_TRUE(rest[(int)Pose::Magic] && rest[(int)Pose::Pop] && rest[(int)Pose::RockLeft]);
+    TEST_ASSERT_TRUE(work[(int)Pose::Type] && work[(int)Pose::Solved] && !work[(int)Pose::Sleep]);
+    TEST_ASSERT_TRUE(stage[(int)Pose::Type] && stage[(int)Pose::Solved] && stage[(int)Pose::Doze]);
+    TEST_ASSERT_TRUE(bit::scene("trumpet", 2450).pose == Pose::Magic);
+    TEST_ASSERT_TRUE(bit::scene("dancing", 500).pose == Pose::RockLeft);
+}
+
+static void test_bit_jump_squashes_before_takeoff_and_after_landing(void) {
+    using bit::Pose;
+    int last = 0;
+    for (unsigned i = 0; i < 14; ++i) {
+        const auto f = bit::act("jumping happy", i, true);
+        TEST_ASSERT_TRUE(f.lift >= 0 && f.lift + bit::H <= 30);
+        TEST_ASSERT_TRUE(i <= 6 ? f.lift >= last : f.lift <= last);
+        last = f.lift;
+    }
+    TEST_ASSERT_TRUE(bit::act("jumping", 2, false).pose == Pose::Crouch);
+    TEST_ASSERT_TRUE(bit::act("jumping", 3, false).pose == Pose::Spring);
+    TEST_ASSERT_TRUE(bit::act("jumping", 5, false).pose == Pose::Leap);
+    TEST_ASSERT_TRUE(bit::act("jumping", 11, false).pose == Pose::Crouch);
+    TEST_ASSERT_TRUE(bit::act("jumping", 12, false).pose == Pose::Land);
+}
+
+static void test_bit_clips_and_mirrors_each_pose(void) {
+    const int w = bit::W * 3, h = bit::H * 3;
+    uint16_t color[w * h + 2] = {};
+    uint8_t alpha[w * h + 2] = {};
+    uint8_t first[w * h];
+    bit::Canvas canvas{color + 1, alpha + 1, w, h};
+    for (int p = 0; p < (int)bit::Pose::Count; ++p) {
+        const auto pose = (bit::Pose)p;
+        memset(canvas.alpha, 0, w * h);
+        bit::draw(canvas, 0, 0, 3, pose, false);
+        TEST_ASSERT_EQUAL_UINT8(255, canvas.alpha[w * (h / 2) + w / 2]);
+        TEST_ASSERT_EQUAL_UINT8(0, canvas.alpha[0]);
+        memcpy(first, canvas.alpha, w * h);
+        memset(canvas.alpha, 0, w * h);
+        bit::draw(canvas, 0, 0, 3, pose, true);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                TEST_ASSERT_EQUAL_UINT8(first[y * w + w - 1 - x], canvas.alpha[y * w + x]);
+        bit::draw(canvas, -w / 2, -h / 2, 3, pose, false);
+        bit::draw(canvas, w / 2, h / 2, 3, pose, false);
+        TEST_ASSERT_EQUAL_UINT16(0, color[0] | color[w * h + 1]);
+        TEST_ASSERT_EQUAL_UINT8(0, alpha[0] | alpha[w * h + 1]);
+    }
+}
+
 static void test_display_activity_without_hooks(void) {
     UsageData d = parse("{\"s\":10,\"w\":40,\"pv\":\"codex\",\"ok\":true}");
     TEST_ASSERT_TRUE(signals_ingest_at(&d, MIN).display_activity);
@@ -327,6 +432,11 @@ static void test_adding_an_account_is_not_a_reset(void) {
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_account_change_is_not_a_reset);
+    RUN_TEST(test_character_follows_last_good_provider);
+    RUN_TEST(test_bit_expressions_and_motion);
+    RUN_TEST(test_bit_status_priority_and_stories);
+    RUN_TEST(test_bit_jump_squashes_before_takeoff_and_after_landing);
+    RUN_TEST(test_bit_clips_and_mirrors_each_pose);
     RUN_TEST(test_display_activity_without_hooks);
     RUN_TEST(test_account_change_is_not_a_limit_crossing);
     RUN_TEST(test_adding_an_account_is_not_a_reset);

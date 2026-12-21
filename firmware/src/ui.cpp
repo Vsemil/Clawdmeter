@@ -830,7 +830,6 @@ static void init_usage_screen(lv_obj_t* scr) {
     lbl_anim = lv_label_create(usage_container);
     lv_label_set_text(lbl_anim, "");
     lv_obj_set_style_text_font(lbl_anim, L.status_font, 0);
-    themed_text(lbl_anim, TH_ACCENT);
     lv_obj_align(lbl_anim, LV_ALIGN_BOTTOM_MID, 0, L.status_y);
 }
 
@@ -842,9 +841,26 @@ static bool     flash_on = false;         // ui_flash_status holds the line
 static uint32_t flash_until = 0;
 static const char* still_shown = nullptr;   // minimal mode: status word on screen
 
+static lv_color_t alert_color(AlertKind k);
+
+static void apply_status_colors(void) {
+    const StatusColors colors = theme_status_colors(last_data.codex, board_caps().mono_panel);
+    lv_obj_set_style_text_color(lbl_anim, alert_active ? alert_color(alert_kind) : lv_color_hex(colors.text), 0);
+    // The spinner is one Unicode character. Colour that range directly so
+    // names and messages containing '#' always remain literal text.
+    const bool spinner = !alert_active && !flash_on && colors.spinner != colors.text;
+    if (spinner) {
+        lv_obj_set_style_bg_color(lbl_anim, COL_BG, LV_PART_SELECTED);
+        lv_obj_set_style_text_color(lbl_anim, lv_color_hex(colors.spinner), LV_PART_SELECTED);
+    }
+    lv_label_set_text_selection_start(lbl_anim, spinner ? 0 : LV_LABEL_TEXT_SELECTION_OFF);
+    lv_label_set_text_selection_end(lbl_anim, spinner ? 1 : LV_LABEL_TEXT_SELECTION_OFF);
+}
+
 // The status line redraws its own text on the next tick.
 static void status_line_invalidate(void) {
     flash_on = false;
+    apply_status_colors();
     anim_last_ms = 0;
     still_shown = nullptr;
     frozen_shown = nullptr;
@@ -915,10 +931,11 @@ void ui_init(void) {
     // Clawd performs in front of the meters, fully drawn, like the
     // attention walk-on (a tap sends him off). Created last so he's on top
     // of everything on the screen. His feet stand on the bottom edge of the
-    // last panel, clear of the (Clawd-orange) status line.
+    // last panel, clear of the status line.
     performer_init(scr, L.card[1].y + L.card[1].h);
 
     lv_obj_set_style_text_align(lbl_anim, LV_TEXT_ALIGN_CENTER, 0);
+    apply_status_colors();
     anim_verb_idx = fitting_verb(0);
 }
 
@@ -1129,6 +1146,7 @@ void ui_set_reset_time(ResetTimeMode mode) {
 
 void ui_apply_theme(void) {
     for (int i = 0; i < n_themed; i++) paint(themed[i]);
+    apply_status_colors();
     apply_pair_text();   // its last line follows the hold state
     if (have_last_data) {
         apply_bar_colors(&last_data);
@@ -1142,7 +1160,9 @@ void ui_update(const UsageData* data) {
     snprintf(last_err, sizeof(last_err), "%s", data->err);   // why the numbers aren't fresh, if they aren't
     data_ok = data->ok;
     if (!data->ok) return;          // a {"ok":false} "no data" beat → fall through to idle, keep last numbers
+    const bool provider_changed = last_data.codex != data->codex;
     last_data = *data;
+    if (provider_changed) apply_status_colors();
     have_last_data = true;
     last_data_ms = lv_tick_get();   // a real usage update just landed
     data_received = true;
@@ -1429,6 +1449,7 @@ void ui_flash_status(const char* text, uint32_t ms) {
     if (alert_active || !lbl_anim) return;
     lv_label_set_text(lbl_anim, text);
     flash_on = true;
+    apply_status_colors();
     flash_until = lv_tick_get() + ms;
 }
 
@@ -1463,7 +1484,7 @@ void ui_set_alert_text(const char* message) {
             shown = text;
         }
         message = shown;
-        lv_obj_set_style_text_color(lbl_anim, alert_color(alert_kind), 0);
+        apply_status_colors();
         // Minimal mode: nothing moves, so a long message is cut, not scrolled.
         lv_label_set_long_mode(lbl_anim, minimal_mode() ? LV_LABEL_LONG_DOT
                                                         : LV_LABEL_LONG_SCROLL_CIRCULAR);
@@ -1474,7 +1495,6 @@ void ui_set_alert_text(const char* message) {
     }
     if (!alert_active) return;
     alert_active = false;
-    lv_obj_set_style_text_color(lbl_anim, COL_ACCENT, 0);
     lv_label_set_long_mode(lbl_anim, LV_LABEL_LONG_WRAP);
     lv_obj_set_size(lbl_anim, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
     status_line_invalidate();

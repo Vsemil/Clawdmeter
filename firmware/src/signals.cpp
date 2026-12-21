@@ -141,6 +141,10 @@ SignalsUpdate signals_ingest_at(const UsageData* d, uint32_t now_ms) {
 }
 
 bool     signals_hooks_seen(void) { return hooks_seen; }
+bool     signals_show_bit(void) { return codex_shown; }
+bool     signals_bit_at_limit(void) {
+    return codex_shown && (codex_session >= 100 || codex_week >= 100);
+}
 int      signals_activity_at(uint32_t now_ms) { return usage_rate_activity_at(now_ms); }
 int      signals_sessions(void) { return sessions; }
 char     signals_last_event(void) { return last_event; }

@@ -29,6 +29,19 @@ See `research/clawd-official/CLAUDE.md` for asset provenance and the format
 details, and `--in` / `--out` to override paths. Rebuild firmware after
 running.
 
+## Bit
+
+Run `node tools/render_bit.js` with ImageMagick 7 to pack the original
+[poses](../assets/bit/poses.png), [motions](../assets/bit/motions.png) and
+[encores](../assets/bit/encores.png) into `firmware/src/bit_art.h`.
+Each sheet has four columns and three rows. Use `--preview DIR` to inspect
+the indexed frames. The converter keeps each pose on its baseline and
+stores its occupied rectangle with a four-byte header (x, y, width, height).
+Keep the pose order in `bit_sprite.h` aligned with the sheets. Set holds
+in the converter in tenths of a second, e.g. `Idle:15 Blink` holds for
+1.5 s then blinks for 100 ms. The app expands the same frames, palette
+and portrait timelines at build time.
+
 ## Icons
 
 ```bash

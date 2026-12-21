@@ -345,6 +345,10 @@ void director_set_tap_face(bool on) {
 
 void director_on_payload(const UsageData* d, const SignalsUpdate* sig) {
     if (!d->valid || !d->ok) return;
+    if (sig->display_activity) {
+        engage();
+        if (beat == B_SCREENSAVER) to_meters(true);
+    }
     // Spend-capped and no-5-hour-limit accounts have no window to start.
     // A Codex account's window says nothing about Claude's: keep the last.
     if (!d->codex) window_not_started = !d->enterprise && !d->weekly_only && d->session_reset_mins < 0;
@@ -738,7 +742,8 @@ static void run_home(uint32_t now) {
         else if (mascot_act("jumping happy", 2)) { joy_pending = false; go(B_CORNER); return; }
     }
     const bool live = ui_meters_live();
-    QuietInput q = { now, last_engagement, signals_hooks_seen(), window_not_started, live };
+    // Bit can nap on a quiet meter even without hooks.
+    QuietInput q = { now, last_engagement, signals_hooks_seen(), signals_show_bit() || window_not_started, live };
     if (screensaver_ready(&q, &clawd_tuning())) { go(B_SCREENSAVER); return; }
     if (live && signals_hooks_seen() && show_gate_ready(&show_gate, now, &clawd_tuning()))
         go(B_SHOW);

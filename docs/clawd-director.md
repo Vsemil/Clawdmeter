@@ -49,7 +49,7 @@ dimmed or see-through, and while he performs he covers part of the panels
 (mostly the weekly one). That's a deliberate trade for the illusion of life:
 a show lasts about 20 s and a tap sends him off at once. His feet stand on
 the bottom edge of the last panel (`performer_init`'s
-`feet_y`), clear of the status line, which is Clawd-orange too. The
+`feet_y`), clear of the status line. The
 performer's image is hidden whenever he's off screen, so the meters' own
 redraws never blend a screen-sized transparent image, and each frame
 invalidates only the cells that changed.
@@ -155,11 +155,21 @@ Small reactions on the meters, from `home` or `corner`:
   loop iteration as the chime.
   If he's out on a trip he hurries back for it; if he's in another room it
   waits up to 5 min for him to sit down. It outranks the wave.
-- **Codex accounts** (`pv:"codex"`, a trial): their numbers aren't
-  Claude's, so `signals` reports them as a replay. They never reach the slow
-  clock, the fresh-window joy and chime, or the rise that counts as you
-  being around, and the "window not started" quiet rule keeps the last
-  Claude payload's value. Hook fields in the same write still fire.
+- **Bit** appears for GPT on the last successful provider reading, including
+  the initial replay. A missed poll keeps the same character. A provider
+  change repaints the current actor in place, including a walk, an alert
+  or the screensaver. The seat follows the state-driven animation idea
+  from [PR #288](https://github.com/HermannBjorgvin/Clawdmeter/pull/288).
+  The seat and Overview share three timelines sampled in 100 ms steps.
+  Rest alternates glances with a falling star, a hat trick, a nap and a
+  dance. Work includes typing and a short break. Stale data keeps Bit
+  asleep. Only changes of pose redraw the seat. Minimal mode and liveliness
+  1 hold a still pose. A full live usage window holds the crossed eyes.
+  Walks and jumps follow the director's steps. Long scenes sample elapsed
+  time independently of the source loop, so even a two-frame loop can play
+  an entire trick. Bit can doze without hooks. A change to either meter wakes
+  the display. These readings still count as replays for Claude's rate,
+  thresholds, fresh-window joy and reset chime.
 
 ### A tap on the meters (the aquarium)
 

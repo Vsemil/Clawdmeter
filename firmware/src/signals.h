@@ -54,6 +54,10 @@ SignalsUpdate signals_ingest_at(const UsageData* d, uint32_t now_ms);
 // "you're back" should only run when this is true; without it Clawd runs on
 // the slow clock alone (design system §08 "Hooks are optional").
 bool     signals_hooks_seen(void);
+// The provider of the last good display payload, including a replay.
+// Retain the same character as the dimmed meters across a missed poll.
+bool     signals_show_bit(void);
+bool     signals_bit_at_limit(void);
 
 int      signals_activity_at(uint32_t now_ms);    // 0-3, -1 unknown/expired
 int      signals_sessions(void);                  // -1 unknown

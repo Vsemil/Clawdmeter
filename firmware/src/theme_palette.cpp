@@ -1,5 +1,6 @@
 #include "theme_palette.h"
 #include "fable.h"
+#include "hal/mono_panel.h"
 #include <string.h>
 
 // Anthropic-inspired dark palette, AMOLED-friendly (true black bg).
@@ -56,6 +57,15 @@ bool theme_palette_set(const uint32_t p[TH_COUNT]) {
     if (memcmp(palette, p, sizeof(palette)) == 0) return false;
     memcpy(palette, p, sizeof(palette));
     return true;
+}
+
+StatusColors theme_status_colors(bool bit, bool mono) {
+    const uint32_t accent = theme_hex(TH_ACCENT);
+    if (!bit || mono) return { accent, accent };
+    // Sample the actual panel background so custom palettes work too.
+    const bool dark = mono_luma565(theme_rgb565(theme_hex(TH_BG))) < 128;
+    return dark ? StatusColors{ 0xa29ef9, 0x758cf8 }
+                : StatusColors{ 0x3630f5, 0x505cf6 };
 }
 
 static uint32_t fable = FABLE_COLOR_DEFAULT;

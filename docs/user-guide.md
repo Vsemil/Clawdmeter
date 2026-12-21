@@ -394,10 +394,22 @@ credits still held beside a ticket, and each one's expiry date, soonest
 first and highlighted (up to six on the largest panels; past that, "+N
 more"). The Overview shows the same card, the macOS menu-bar panel a row of
 up to four dates under the meter, and the Linux and Windows tray menus one
-line, such as "3 resets · next expires Nov 30". Clawd stays as he is: his
-reactions follow Claude Code's hooks, and Codex numbers don't touch his mood
-or the reset chime. With no Codex folder, nothing about Codex is polled or
-shown beyond the trial note on the Accounts page.
+line, such as "3 resets · next expires Nov 30".
+
+**Bit** is the purple inkblot with the mint stitch. Selecting a GPT account
+brings Bit to the meters, the Overview, the tray icon and the Mac menu.
+On colour displays the status line uses blue and violet while Bit is on
+the meters. Alerts keep their own colours. Switching back to Claude restores
+the theme's accent.
+In the corner and on the Overview page, Bit catches a star, tries on a
+wizard hat and dances in headphones. During work Bit types on a tiny
+laptop. With stale data Bit dozes and blows a bubble. At 100% in either
+usage window Bit flattens with crossed eyes. Set **Animation silliness**
+to 1 to keep the portrait still. A tap on the meters
+brings the matching face up to the glass. Switching back to Claude restores
+Clawd and preserves his rate history and reset chime.
+
+![Bit typing, dancing, catching a star, napping and performing tricks](../assets/bit/preview.gif)
 
 The device boots to the meters. Clawd performs his shows right on them,
 in front of the panels. Tap a show or the screensaver to send him back to

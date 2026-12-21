@@ -6,6 +6,7 @@
 //! (palette indices, row-major) and `IDLE_PALETTE` (0xRRGGBB, index 0 =
 //! background).
 //!
+//! Bit's felt sprites and palette come from `bit_art.h`.
 //! On Windows it also embeds the app icon and manifest in `clawdmeter.exe`.
 
 use std::env;
@@ -31,7 +32,7 @@ fn rgb565_to_888(v: u16) -> u32 {
 
 /// The comma-separated numbers inside `{ … }` after `marker`.
 fn array_after(src: &str, marker: &str) -> Vec<u32> {
-    let start = src.find(marker).unwrap_or_else(|| panic!("{marker} not found in splash_animations.h"));
+    let start = src.find(marker).unwrap_or_else(|| panic!("{marker} not found in art header"));
     let open = start + src[start..].find('{').expect("array opens");
     let close = open + src[open..].find('}').expect("array closes");
     src[open + 1..close]
@@ -46,6 +47,56 @@ fn array_after(src: &str, marker: &str) -> Vec<u32> {
             }
         })
         .collect()
+}
+
+/// Expand the panel's indexed frames once at build time.
+fn bit_art(manifest: &Path) {
+    let header = manifest.join("../../../firmware/src/bit_art.h");
+    println!("cargo:rerun-if-changed={}", header.display());
+    let src = fs::read_to_string(header).expect("read bit_art.h");
+    let palette = array_after(&src, "constexpr uint32_t palette[]");
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let names: Vec<_> = src
+        .split_once("frames[] = {")
+        .expect("Bit frame table")
+        .1
+        .split_once('}')
+        .expect("Bit frame table end")
+        .0
+        .split(',')
+        .map(str::trim)
+        .collect();
+    let (width, height) = (BODY_W * 8, BODY_H * 8);
+    let mut art = String::from(
+        "/// Expressions shared with the board.\n\
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]\npub enum BitPose {\n",
+    );
+    let mut rgba = Vec::new();
+    for name in &names {
+        art.push_str(&format!("/// {name} frame.\n{name},\n"));
+        let frame = array_after(&src, &format!("constexpr uint8_t {name}[]"));
+        let [x, y, w, h] = std::array::from_fn(|i| frame[i] as usize);
+        assert!(x + w <= width && y + h <= height && w * h == frame.len() - 4, "bad rectangle for {name}");
+        let start = rgba.len();
+        rgba.resize(start + width * height * 4, 0u8);
+        for (i, &index) in frame[4..].iter().enumerate() {
+            let [a, r, g, b] = palette[index as usize].to_be_bytes();
+            let at = start + ((y + i / w) * width + x + i % w) * 4;
+            rgba[at..at + 4].copy_from_slice(&[r, g, b, a]);
+        }
+    }
+    art.push_str(&format!("}}\nconst BIT_COUNT: usize = {};\n", names.len()));
+    for clip in ["Rest", "Work", "Nap"] {
+        let ticks = array_after(&src, &format!("constexpr uint8_t {clip}[]"));
+        assert!(!ticks.is_empty());
+        art.push_str(&format!("const {}: &[BitPose] = &[", clip.to_uppercase()));
+        for i in ticks {
+            art.push_str(&format!("BitPose::{},", names[i as usize]));
+        }
+        art.push_str("];\n");
+    }
+    fs::write(out.join("bit.rs"), art).expect("write Bit animations");
+    fs::write(out.join("bit.rgba"), rgba).expect("write Bit frames");
 }
 
 /// The exe's icon in Explorer, the taskbar and Alt-Tab, from the `.ico`
@@ -76,6 +127,7 @@ fn windows_resources(_: &Path) {}
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     windows_resources(&manifest);
+    bit_art(&manifest);
     let header = manifest.join("../../../firmware/src/splash_animations.h");
     println!("cargo:rerun-if-changed={}", header.display());
     let src = fs::read_to_string(&header)

@@ -16,6 +16,13 @@ fn main() {
     let out = std::path::PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| ".".into()));
     std::fs::create_dir_all(&out).expect("out dir");
     let mtm = objc2::MainThreadMarker::new().expect("main thread");
+    // Review the actual status icon at each platform size too.
+    for size in [16, 32] {
+        use clawdmeter_app::art::{tray_icon_rgba, BitPose, Portrait, TrayState};
+        let rgba = tray_icon_rgba(TrayState::Connected, size, Portrait::Bit(BitPose::Idle));
+        let path = out.join(format!("bit-tray-{size}.png"));
+        image::save_buffer(path, &rgba, size, size, image::ColorType::Rgba8).expect("tray preview");
+    }
     let _app = objc2_app_kit::NSApplication::sharedApplication(mtm);
     {
         use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};

@@ -70,6 +70,29 @@ static void test_new_clawd_recolours_only_his_body(void) {
     TEST_ASSERT_EQUAL_HEX16(0xFFFF, theme_clawd_art(CLAWD_ART_BODY, 0xffffff));
 }
 
+static void test_status_colors_follow_provider_and_background(void) {
+    uint32_t p[TH_COUNT];
+    memcpy(p, THEME_DEFAULTS, sizeof(p));
+    p[TH_ACCENT] = 0xe48c44;
+    theme_palette_set(p);
+    const StatusColors dark = theme_status_colors(true, false);
+    TEST_ASSERT_EQUAL_HEX32(0xa29ef9, dark.text);
+    TEST_ASSERT_EQUAL_HEX32(0x758cf8, dark.spinner);
+    const StatusColors mono = theme_status_colors(true, true);
+    TEST_ASSERT_EQUAL_HEX32(p[TH_ACCENT], mono.text);
+    TEST_ASSERT_EQUAL_HEX32(mono.text, mono.spinner);
+
+    p[TH_BG] = 0xfaf9f5;
+    theme_palette_set(p);
+    const StatusColors light = theme_status_colors(true, false);
+    TEST_ASSERT_EQUAL_HEX32(0x3630f5, light.text);
+    TEST_ASSERT_EQUAL_HEX32(0x505cf6, light.spinner);
+    const StatusColors classic = theme_status_colors(false, false);
+    TEST_ASSERT_EQUAL_HEX32(p[TH_ACCENT], classic.text);
+    TEST_ASSERT_EQUAL_HEX32(classic.text, classic.spinner);
+    theme_palette_set(THEME_DEFAULTS);
+}
+
 static void test_rgb565(void) {
     TEST_ASSERT_EQUAL_HEX16(0xF800, theme_rgb565(0xff0000));
     TEST_ASSERT_EQUAL_HEX16(0x07E0, theme_rgb565(0x00ff00));
@@ -118,6 +141,7 @@ int main(void) {
     RUN_TEST(test_default_clawd_keeps_the_official_colours);
     RUN_TEST(test_sprites_follow_the_palette);
     RUN_TEST(test_new_clawd_recolours_only_his_body);
+    RUN_TEST(test_status_colors_follow_provider_and_background);
     RUN_TEST(test_rgb565);
     RUN_TEST(test_mono_panel_prints_the_default_palette);
     RUN_TEST(test_fable_colour);

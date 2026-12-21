@@ -7,6 +7,7 @@ use clawdmeter_core::usage::{fable_reaches_week, FABLE_WEEKLY_SHARE_PCT};
 use clawdmeter_core::{Paths, Settings};
 use clawdmeter_flash::release::release_tag;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use gpui::{
     div, prelude::*, px, relative, rgb, AnyElement, Context, Corner, Entity, EventEmitter, FocusHandle, Rgba,
@@ -15,11 +16,11 @@ use gpui::{
 
 use super::theme::{Theme, FONT_BODY, FONT_DISPLAY, FONT_MONO, R_M, R_PILL};
 use super::widgets::{
-    button, clawd, dot, icon, icon_button, menu_button, menu_row, notice, one_line, popover_menu, toggle, tone_color,
-    tooltip, usage_tone, ButtonKind, Dots, Tone, ICON_BUTTON,
+    button, dot, icon, icon_button, menu_button, menu_row, notice, one_line, popover_menu, portrait, toggle,
+    tone_color, tooltip, usage_tone, ButtonKind, Dots, Tone, ICON_BUTTON,
 };
 use super::{command, live_status, not_running_text, Navigate, REFRESH};
-use crate::art::TrayState;
+use crate::art::{Portrait, TrayState};
 use crate::i18n::{tr, trf};
 use crate::ipc::{AppCommand, StatusSnapshot};
 use crate::{ago, tilde, Page};
@@ -28,6 +29,10 @@ use crate::{ago, tilde, Page};
 pub struct OverviewView {
     paths: Paths,
     snap: Option<StatusSnapshot>,
+    portrait: Portrait,
+    portrait_start: Instant,
+    portrait_timer: Option<gpui::Task<()>>,
+    animate: bool,
     /// When the refresh button was pressed, until that check has run.
     refreshing: Option<i64>,
     /// `desktop_chime` in the config.
@@ -67,6 +72,10 @@ impl OverviewView {
         let mut v = OverviewView {
             paths,
             snap: None,
+            portrait: Portrait::Clawd,
+            portrait_start: Instant::now(),
+            portrait_timer: None,
+            animate: true,
             refreshing: None,
             desktop_chime: false,
             reset: ResetFormat::default(),
@@ -88,7 +97,10 @@ impl OverviewView {
 
     fn reload(&mut self, now: i64) {
         self.snap = live_status(&self.paths);
+        let face = self.snap.as_ref().map_or(Portrait::Clawd, Portrait::for_status);
+        let was_animated = self.animate;
         if let Ok(s) = Settings::load(&self.paths) {
+            self.animate = s.liveliness > 1;
             self.desktop_chime = s.desktop_chime;
             self.reset.mode = s.reset_time;
             self.reset.clock = s.clock;
@@ -97,6 +109,11 @@ impl OverviewView {
             self.account_menu_open &= self.accounts.len() > 1;
             self.device_account = s.chosen_account().cloned();
             self.skipped_firmware = s.skipped_firmware;
+        }
+        if self.portrait != face || self.animate != was_animated {
+            self.portrait = face;
+            self.portrait_start = Instant::now();
+            self.portrait_timer = None;
         }
         if let Some(at) = self.refreshing {
             if self.snap.as_ref().is_none_or(|s| refresh_settled(s, at, now)) {
@@ -112,6 +129,25 @@ impl OverviewView {
         if self.snap.is_some() || before.is_some() {
             cx.notify();
         }
+    }
+
+    // Schedule just the next expression while this page is drawn. A blink
+    // does not read the status file or increase the daemon's poll rate.
+    fn current_portrait(&mut self, cx: &mut Context<Self>) -> Portrait {
+        if !self.animate {
+            return self.portrait;
+        }
+        let (face, next) = self.portrait.at_time(self.portrait_start.elapsed().as_millis() as u64);
+        if let Some(ms) = next.filter(|_| self.portrait_timer.is_none()) {
+            self.portrait_timer = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(ms)).await;
+                let _ = this.update(cx, |v, cx| {
+                    v.portrait_timer = None;
+                    cx.notify();
+                });
+            }));
+        }
+        face
     }
 
     /// New firmware is out for the connected device, and not skipped: the
@@ -243,7 +279,7 @@ pub fn state_title(s: &StatusSnapshot) -> &'static str {
         (_, TrayState::Stale) => tr("Usage out of date"),
         (_, TrayState::Searching) => tr("Looking for Clawdmeter"),
         (_, TrayState::AuthError) => tr("Signed out"),
-        (_, TrayState::Attention) => tr("Claude needs you"),
+        (_, TrayState::Attention) => TrayState::Attention.label(s.codex),
     }
 }
 
@@ -527,6 +563,7 @@ impl Render for OverviewView {
         let t = Theme::for_appearance(window.appearance());
         let now = clawdmeter_core::unix_now();
         let home = self.paths.home.clone();
+        let face = self.current_portrait(cx);
         let (tone, title, sub) = match &self.snap {
             None => (Tone::Plain, tr("Not running"), not_running_text().to_string()),
             Some(s) => {
@@ -630,7 +667,7 @@ impl Render for OverviewView {
             .flex()
             .items_start()
             .gap(px(gap))
-            .child(div().debug_selector(|| "header-clawd".into()).child(clawd(cell)))
+            .child(div().debug_selector(|| "header-clawd".into()).child(portrait(cell, face)))
             .child(
                 div()
                     .flex()

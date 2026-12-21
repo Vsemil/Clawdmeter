@@ -253,6 +253,27 @@ static bool face_during(uint32_t ms) {
     return up;
 }
 
+static void test_bit_quiet_without_hooks_and_wake_on_usage(void) {
+    fresh_director();
+    signals_clear();
+    UsageData d = live_payload();
+    d.codex = true;
+    send(d, signals_ingest_at(&d, fake_now_ms));
+    TEST_ASSERT_FALSE(signals_hooks_seen());
+    run_for(17 * 1000);
+    TEST_ASSERT_EQUAL_STRING("screensaver", director_beat_name());
+    d.replay = true;
+    send(d, signals_ingest_at(&d, fake_now_ms));
+    run_for(500);
+    TEST_ASSERT_EQUAL_STRING("screensaver", director_beat_name());
+    d.replay = false;
+    d.weekly_pct++;
+    send(d, signals_ingest_at(&d, fake_now_ms));
+    run_for(5000);
+    TEST_ASSERT_EQUAL_STRING("home", director_beat_name());
+    assert_one_clawd();
+}
+
 static void test_screensaver_off_keeps_the_face_away(void) {
     fresh_director();
     director_set_screensaver(0);
@@ -477,6 +498,7 @@ int main(int, char**) {
     RUN_TEST(test_fuzz_one_clawd_at_every_attention_animation);
     RUN_TEST(test_fanfare);
     RUN_TEST(test_screensaver_off_keeps_the_face_away);
+    RUN_TEST(test_bit_quiet_without_hooks_and_wake_on_usage);
     RUN_TEST(test_tap_face_off_absorbs_the_tap_but_keeps_the_screensaver);
     RUN_TEST(test_longer_screensaver_waits_longer);
     RUN_TEST(test_tap_face_off_mid_peek_hop);
