@@ -1232,7 +1232,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn diagnostic_names_the_provider_on_timeout() {
         let timeout = UsageError::Timeout;
@@ -1256,13 +1255,18 @@ mod tests {
 
     #[test]
     fn finds_the_newest_desktop_bundled_claude() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("cm-bundled-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let put = |rel: &str, exec: bool| {
             let p = root.join(rel);
+            // Windows looks for claude.exe. A plain claude must be ignored.
+            #[cfg(windows)]
+            let p = if exec { p.with_extension("exe") } else { p };
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 })).unwrap();
             p
         };
