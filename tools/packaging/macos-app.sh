@@ -20,24 +20,7 @@ app="$stage/Clawdmeter.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp desktop/target/release/clawdmeter "$app/Contents/MacOS/clawdmeter"
 cp tools/packaging/icons/clawdmeter.icns "$app/Contents/Resources/"
-cat > "$app/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>CFBundleIconFile</key><string>clawdmeter</string>
-  <key>CFBundleIdentifier</key><string>com.clawdmeter.app</string>
-  <key>CFBundleName</key><string>Clawdmeter</string>
-  <key>CFBundleExecutable</key><string>clawdmeter</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>$ver</string>
-  <key>CFBundleVersion</key><string>$ver</string>
-  <key>LSMinimumSystemVersion</key><string>11.0</string>
-  <key>LSUIElement</key><true/>
-  <key>NSBluetoothAlwaysUsageDescription</key><string>Clawdmeter sends your Claude Code usage to your Clawdmeter over Bluetooth.</string>
-  <key>NSCalendarsFullAccessUsageDescription</key><string>Clawdmeter shows meeting reminders on your desk display.</string>
-  <key>NSCalendarsUsageDescription</key><string>Clawdmeter shows meeting reminders on your desk display.</string>
-</dict></plist>
-PLIST
+bash tools/packaging/macos-info.sh "$ver" > "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 # A stable signing identity keeps the Bluetooth and calendar grants across
 # rebuilds (macOS ties them to the designated requirement: an ad-hoc one is

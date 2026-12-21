@@ -4,12 +4,18 @@ on:
   pull_request:
     paths:
       - "desktop/**"
+      - "firmware/src/bit_art.h"
+      - "firmware/src/splash_animations.h"
+      - "tools/packaging/macos-info.sh"
       - ".github/workflows/desktop.yml"
       - ".github/actions/linux-desktop-deps/**"
   push:
     branches: [main]
     paths:
       - "desktop/**"
+      - "firmware/src/bit_art.h"
+      - "firmware/src/splash_animations.h"
+      - "tools/packaging/macos-info.sh"
       - ".github/workflows/desktop.yml"
       - ".github/actions/linux-desktop-deps/**"
   workflow_dispatch:
@@ -69,5 +75,14 @@ jobs:
         with:
           workspaces: desktop
       - run: cargo test -p clawdmeter-core --locked
+      - name: Check macOS app permissions
+        if: runner.os == 'macOS'
+        run: |
+          plist="$RUNNER_TEMP/Info.plist"
+          bash ../tools/packaging/macos-info.sh 2.9.1-ru.1 > "$plist"
+          plutil -lint "$plist"
+          for key in NSBluetoothAlwaysUsageDescription NSCalendarsUsageDescription NSCalendarsFullAccessUsageDescription; do
+            plutil -extract "$key" raw -expect string "$plist"
+          done
       - if: matrix.lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

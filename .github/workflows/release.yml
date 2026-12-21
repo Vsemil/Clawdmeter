@@ -164,23 +164,7 @@ jobs:
               lipo -info "$app/Contents/MacOS/clawdmeter"
               mkdir -p "$app/Contents/Resources"
               cp tools/packaging/icons/clawdmeter.icns "$app/Contents/Resources/"
-              ver="${tag#v}"
-              {
-                echo '<?xml version="1.0" encoding="UTF-8"?>'
-                echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
-                echo '<plist version="1.0"><dict>'
-              echo '  <key>CFBundleIconFile</key><string>clawdmeter</string>'
-                echo '  <key>CFBundleIdentifier</key><string>com.clawdmeter.app</string>'
-                echo '  <key>CFBundleName</key><string>Clawdmeter</string>'
-                echo '  <key>CFBundleExecutable</key><string>clawdmeter</string>'
-                echo '  <key>CFBundlePackageType</key><string>APPL</string>'
-                echo "  <key>CFBundleShortVersionString</key><string>$ver</string>"
-                echo "  <key>CFBundleVersion</key><string>$ver</string>"
-                echo '  <key>LSMinimumSystemVersion</key><string>11.0</string>'
-                echo '  <key>LSUIElement</key><true/>'
-                echo '  <key>NSBluetoothAlwaysUsageDescription</key><string>Clawdmeter sends your Claude Code usage to your Clawdmeter over Bluetooth.</string>'
-                echo '</dict></plist>'
-              } > "$app/Contents/Info.plist"
+              bash tools/packaging/macos-info.sh "${tag#v}" > "$app/Contents/Info.plist"
               plutil -lint "$app/Contents/Info.plist"
               codesign --force --sign - "$app"
               codesign --verify --verbose "$app"
@@ -249,6 +233,8 @@ jobs:
     name: Publish GitHub Release
     needs: [envs, firmware, desktop]
     runs-on: ubuntu-latest
+    env:
+      PRERELEASE: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha') }}
     permissions:
       contents: write
     steps:
@@ -271,10 +257,19 @@ jobs:
           LEGACY_FIRMWARE_TAG: "v2.9.0"
         run: |
           python3 tools/ci/package_firmware.py --dist dist --version "$TAG" --legacy-tag "$LEGACY_FIRMWARE_TAG"
-          (cd dist && sha256sum -- * > SHA256SUMS)
+          # A stable release is also the updater's source on all three platforms.
+          cd dist
+          for file in "clawdmeter-$TAG-linux-x86_64.tar.gz" "clawdmeter_${TAG#v}_amd64.deb" \
+                      "clawdmeter-$TAG-x86_64.AppImage" "clawdmeter-$TAG-macos-universal.dmg" \
+                      "clawdmeter-$TAG-macos-universal.tar.gz" "clawdmeter-$TAG-windows-x86_64.msi" \
+                      "clawdmeter-$TAG-windows-x86_64.zip"; do
+            test -s "$file" || { echo "::error::Missing desktop package $file"; exit 1; }
+          done
+          sha256sum -- * > SHA256SUMS
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: dist/*
           generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha') }}
+          prerelease: ${{ env.PRERELEASE }}
+          make_latest: ${{ env.PRERELEASE == 'true' && 'false' || 'true' }}
           fail_on_unmatched_files: true
