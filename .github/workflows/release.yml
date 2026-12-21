@@ -23,6 +23,12 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build and verify without publishing (vX.Y.Z[-suffix])"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -34,7 +40,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   # Run steps read the tag from this variable instead of an inline expression.
-  TAG: ${{ github.ref_name }}
+  TAG: ${{ inputs.version || github.ref_name }}
 
 jobs:
   envs:
@@ -62,15 +68,14 @@ jobs:
     name: Firmware ${{ matrix.env }}
     needs: envs
     runs-on: ubuntu-latest
+    env:
+      # Use the same version for compilation and PlatformIO metadata.
+      PLATFORMIO_BUILD_FLAGS: -DCLAWD_VERSION=\"${{ inputs.version || github.ref_name }}\"
     strategy:
       # One board's failure shouldn't hide the others'; publish needs all.
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.envs.outputs.matrix) }}
-    env:
-      # Baked into the image; the firmware's serial `info` command reports it
-      # and the desktop app compares it with manifest.json's version.
-      PLATFORMIO_BUILD_FLAGS: -DCLAWD_VERSION=\"${{ github.ref_name }}\"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-pio
@@ -100,7 +105,7 @@ jobs:
             os: ubuntu-22.04
             targets: x86_64-unknown-linux-gnu
           - name: macos-universal
-            os: macos-15
+            os: macos-15-intel
             targets: aarch64-apple-darwin,x86_64-apple-darwin
           - name: windows-x86_64
             os: windows-latest
@@ -162,12 +167,15 @@ jobs:
                 desktop/target/aarch64-apple-darwin/release/clawdmeter \
                 desktop/target/x86_64-apple-darwin/release/clawdmeter
               lipo -info "$app/Contents/MacOS/clawdmeter"
+              lipo "$app/Contents/MacOS/clawdmeter" -verify_arch x86_64
+              lipo "$app/Contents/MacOS/clawdmeter" -verify_arch arm64
               mkdir -p "$app/Contents/Resources"
               cp tools/packaging/icons/clawdmeter.icns "$app/Contents/Resources/"
               bash tools/packaging/macos-info.sh "${tag#v}" > "$app/Contents/Info.plist"
               plutil -lint "$app/Contents/Info.plist"
               codesign --force --sign - "$app"
               codesign --verify --verbose "$app"
+              test "$("$app/Contents/MacOS/clawdmeter" --version)" = "clawdmeter ${tag#v}"
               tar -C stage -czf "dist/clawdmeter-$tag-${{ matrix.name }}.tar.gz" .
               # Drag-to-Applications disk image of the same signed bundle,
               # its window laid out by tools/packaging/macos/.
@@ -229,19 +237,16 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  publish:
-    name: Publish GitHub Release
+  package:
+    name: Verify and package release
     needs: [envs, firmware, desktop]
     runs-on: ubuntu-latest
-    env:
-      PRERELEASE: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha') }}
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
+          pattern: "{firmware,desktop}-*"
           merge-multiple: true
       - name: manifest.json + ESP Web Tools manifests
         run: |
@@ -266,6 +271,29 @@ jobs:
             test -s "$file" || { echo "::error::Missing desktop package $file"; exit 1; }
           done
           sha256sum -- * > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-latest
+    env:
+      PRERELEASE: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha') }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist
+      - run: cd dist && sha256sum --check --strict SHA256SUMS
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: dist/*

@@ -62,9 +62,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macos-15: the image the release builds on (GPUI compiles Metal
-          # shaders with the Xcode it ships).
-          - os: macos-15
+          # Match the release host. Xcode 16.4 includes the Metal compiler.
+          - os: macos-15-intel
             lint: true
           - os: windows-latest
             lint: false
