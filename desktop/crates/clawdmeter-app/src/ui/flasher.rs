@@ -7,10 +7,17 @@
 //! left, shown at true aspect ratio. Images come from the latest GitHub
 //! Release (or a local release folder with a manifest.json) and are checked
 //! against the manifest's sha256 before anything is written.
+//!
+//! A board connected over Bluetooth whose firmware takes updates (its INFO
+//! characteristic, in the tray's status) can skip the cable: the Connect step
+//! offers "Update over Bluetooth", which goes straight to Firmware with the
+//! board's own env. Install then hands the application image to the tray
+//! (`ipc::save_firmware_request`, `AppCommand::FirmwareUpdate`), whose daemon
+//! sends it over its link, and the Flash step follows the status file.
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clawdmeter_core::{Paths, Settings};
 use clawdmeter_flash::device::{self, ChipInfo, DeviceError, FirmwareInfo, FlashProgress, Identification};
@@ -23,10 +30,27 @@ use super::theme::{Theme, FONT_DISPLAY, FONT_MONO, R_M, R_PILL, R_S};
 use super::widgets::{bar, button, caption, card, clawd, icon, kv, notice, para, pill, ButtonKind, Tone};
 use super::{command, live_status, run_blocking, Navigate, REFRESH};
 use crate::boards::{self, BoardInfo};
+use crate::daemon::FirmwareRequest;
 use crate::i18n::{tr, trf};
-use crate::ipc::{self, AppCommand, FirmwareRecord};
+use crate::ipc::{self, AppCommand, FirmwareRecord, StatusSnapshot};
 use crate::Page;
 use clawdmeter_core::config::Lang;
+
+/// How long the tray gets to pick up a Bluetooth update before the page
+/// says it didn't.
+const BT_PICKUP: Duration = Duration::from_secs(15);
+/// How long the update may vanish from the tray's status once it showed
+/// (the tray quit or restarted) before the page gives up on it.
+const BT_LOST: Duration = Duration::from_secs(45);
+
+/// How the image reaches the board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    /// Written over USB with espflash.
+    Usb,
+    /// Sent over the tray's Bluetooth link.
+    Bluetooth,
+}
 
 /// The step header. "Firmware" is «Прошивка» everywhere else, and so is
 /// the Flash step, so in Russian this step is named for what it does: the
@@ -80,6 +104,7 @@ fn release_error(e: &release::ReleaseError) -> String {
         E::Manifest(_) => {
             tr("Couldn't read this release's manifest.json. Check that the app supports this release.").into()
         }
+        E::NewerAppRequired(tag) => trf("Update Clawdmeter before installing firmware {}.", &[tag]),
         E::MissingAsset(n) => trf("This release is missing {}.", &[n]),
         E::HashMismatch { file, .. } => trf("Checksum mismatch for {}. Download it again before flashing.", &[file]),
         E::Io(io) => match io.kind() {
@@ -121,7 +146,7 @@ impl Source {
 }
 
 /// Read a local release folder's manifest.json.
-fn load_local(path: &std::path::Path) -> Result<Source, (String, bool)> {
+fn load_local(path: &std::path::Path, app_version: &str) -> Result<Source, (String, bool)> {
     std::fs::read_to_string(path)
         .map_err(|e| trf("Couldn't open {}. {}", &[&path.display(), &crate::errors::io_message(&e)]))
         .and_then(|s| {
@@ -129,6 +154,10 @@ fn load_local(path: &std::path::Path) -> Result<Source, (String, bool)> {
                 log::warn!("{}: {e}", path.display());
                 tr("This file isn't a valid Clawdmeter release manifest.").to_string()
             })
+        })
+        .and_then(|manifest| {
+            release::check_firmware(app_version, &manifest.version).map_err(|e| e.to_string())?;
+            Ok(manifest)
         })
         .map(|manifest| Source::Local { dir: path.parent().map(PathBuf::from).unwrap_or_default(), manifest })
         .map_err(|m| (m, false))
@@ -253,6 +282,23 @@ pub struct FlasherView {
     error: Option<String>,
     connected: bool,
     ticks: u32,
+    /// USB, or the Bluetooth path.
+    via: Via,
+    /// The tray's status, re-read each tick while on screen or updating.
+    live: Option<StatusSnapshot>,
+    /// The Bluetooth request in flight: its id and when it went out.
+    bt_request: Option<(u64, Instant)>,
+    /// The last update state the status showed for it.
+    bt_state: Option<String>,
+    /// When the status last showed it.
+    bt_seen_at: Option<Instant>,
+    /// It ended on the version the board already ran (`UpdateSnapshot::reinstall`).
+    bt_reinstall: bool,
+    /// How many of `candidates` show before "Show more": the identified board
+    /// and its siblings, or every chip match when nothing named itself.
+    shown: usize,
+    /// The rest of `candidates` is unfolded.
+    show_all: bool,
 }
 
 impl EventEmitter<Navigate> for FlasherView {}
@@ -346,9 +392,17 @@ impl FlasherView {
             error: None,
             connected: false,
             ticks: 0,
+            via: Via::Usb,
+            live: None,
+            bt_request: None,
+            bt_state: None,
+            bt_seen_at: None,
+            bt_reinstall: false,
+            shown: 0,
+            show_all: false,
         };
         if let Some(m) = manifest {
-            v.source = Some(load_local(&m));
+            v.source = Some(load_local(&m, release::installer_version()));
             v.requested = true;
         }
         v
@@ -385,7 +439,15 @@ impl FlasherView {
 
     /// Write the fetched image (what the Flash button does).
     pub fn flash(&mut self, cx: &mut Context<Self>) {
-        self.start_flash(cx);
+        self.install(cx);
+    }
+
+    /// Install the fetched image the way this run reaches the board.
+    fn install(&mut self, cx: &mut Context<Self>) {
+        match self.via {
+            Via::Usb => self.start_flash(cx),
+            Via::Bluetooth => self.start_bluetooth(cx),
+        }
     }
 
     /// Open or close the "Don't have one?" board list.
@@ -404,6 +466,19 @@ impl FlasherView {
         &self.candidates
     }
 
+    /// How many candidates the Identify page shows, whether the fold is open,
+    /// and whether it has to be because the pick is past it.
+    fn fold(&self) -> (usize, bool, bool) {
+        let past_fold = self
+            .pick
+            .as_ref()
+            .and_then(|p| self.candidates.iter().position(|c| c == p))
+            .is_some_and(|i| i >= self.shown);
+        let unfolded = self.show_all || past_fold;
+        let visible = if unfolded { self.candidates.len() } else { self.shown.min(self.candidates.len()) };
+        (visible, unfolded, past_fold)
+    }
+
     /// Writing to the board right now (don't walk away).
     pub fn flashing(&self) -> bool {
         self.flashing
@@ -417,6 +492,11 @@ impl FlasherView {
     /// The board on USB already runs this release (or newer).
     pub fn up_to_date(&self) -> bool {
         let (Some(info), Some(Ok(source))) = (&self.info, &self.source) else { return false };
+        // Picking another board than the one the firmware named is a change,
+        // whatever version it runs.
+        if self.pick.as_deref().is_some_and(|p| p != info.env) {
+            return false;
+        }
         info.ver.trim_start_matches(['v', 'V']).starts_with(|c: char| c.is_ascii_digit())
             && !clawdmeter_flash::manifest::is_newer(&source.manifest().version, &info.ver)
     }
@@ -429,7 +509,7 @@ impl FlasherView {
         run_blocking(
             cx,
             move || {
-                release::release_for_app(&repo, crate::version()).map_err(|e| {
+                release::release_for_app(&repo, release::installer_version()).map_err(|e| {
                     log::warn!("release check for {repo}: {e} ({})", e.detail().unwrap_or_default());
                     let custom = repo != clawdmeter_flash::DEFAULT_RELEASE_REPO;
                     let none_yet = matches!(e, release::ReleaseError::NoRelease);
@@ -464,7 +544,7 @@ impl FlasherView {
             if let Ok(Ok(Some(mut paths))) = rx.await {
                 let Some(path) = paths.pop() else { return };
                 let _ = this.update(cx, |v, cx| {
-                    v.source = Some(load_local(&path));
+                    v.source = Some(load_local(&path, release::installer_version()));
                     v.error = None;
                     if v.port.is_some() {
                         v.step = Step::Identify;
@@ -477,8 +557,42 @@ impl FlasherView {
         .detach();
     }
 
+    /// How the image goes to the board.
+    pub fn via(&self) -> Via {
+        self.via
+    }
+
+    /// The connected board, when it takes updates over Bluetooth and this
+    /// release has an image for it: its env and the version it runs.
+    fn bluetooth_board(&self) -> Option<(String, String)> {
+        let live = self.live.as_ref().filter(|s| s.link == "connected" && s.device_ota == Some(true))?;
+        let env = live.device_env.clone()?;
+        let source = self.source.as_ref()?.as_ref().ok()?;
+        source.manifest().board(&env)?;
+        Some((env, live.device_ver.clone().unwrap_or_default()))
+    }
+
+    /// Take the Bluetooth path for the connected board: fetch its image.
+    pub fn update_over_bluetooth(&mut self, cx: &mut Context<Self>) {
+        let Some((env, _)) = self.bluetooth_board() else { return };
+        self.via = Via::Bluetooth;
+        self.pick = Some(env);
+        self.error = None;
+        self.start_download(cx);
+    }
+
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.ticks += 1;
+        let bt_running = self.via == Via::Bluetooth && self.step == Step::Flash;
+        if self.active || bt_running {
+            self.live = live_status(&self.paths);
+        }
+        if !bt_running && self.active && self.mode == FlashMode::Page && self.step == Step::Connect {
+            self.adopt_running_update();
+        }
+        if self.via == Via::Bluetooth && self.step == Step::Flash {
+            self.follow_bluetooth(cx);
+        }
         if self.active && self.step == Step::Connect && !self.probing && self.ticks.is_multiple_of(2) {
             if let Some(p) = self.hw.ports().into_iter().next() {
                 self.port = Some(p);
@@ -500,6 +614,8 @@ impl FlasherView {
         self.probing = true;
         self.error = None;
         self.candidates.clear();
+        self.shown = 0;
+        self.show_all = false;
         self.pick = None;
         self.info = None;
         self.chip = None;
@@ -535,14 +651,23 @@ impl FlasherView {
                         v.info = info;
                         match id {
                             Identification::Firmware(i) => {
-                                v.candidates = vec![i.env.clone()];
+                                let (candidates, shown) = match &v.source {
+                                    Some(Ok(source)) => firmware_candidates(source.manifest(), &i.env),
+                                    _ => (vec![i.env.clone()], 1),
+                                };
+                                v.candidates = candidates;
+                                v.shown = shown;
                                 v.pick = Some(i.env);
                             }
                             Identification::Unique(env) => {
                                 v.candidates = vec![env.clone()];
+                                v.shown = 1;
                                 v.pick = Some(env);
                             }
-                            Identification::Choose(envs) => v.candidates = envs,
+                            Identification::Choose(envs) => {
+                                v.shown = envs.len();
+                                v.candidates = envs;
+                            }
                             Identification::Unsupported(c) => {
                                 v.error = Some(trf(
                                     "This board has an {}{}. None of the boards in this release match it.",
@@ -687,11 +812,141 @@ impl FlasherView {
         .detach();
     }
 
+    /// Hand the application image to the tray to send over Bluetooth.
+    fn start_bluetooth(&mut self, cx: &mut Context<Self>) {
+        let (Some(Ok(data)), Some(board)) = (self.image.clone(), self.board_image()) else { return };
+        let version = self.source.as_ref().and_then(|s| s.as_ref().ok()).map(Source::version).unwrap_or_default();
+        self.step = Step::Flash;
+        self.progress = 0.;
+        self.error = None;
+        self.bt_state = None;
+        self.bt_reinstall = false;
+        let Some(app) = device::app_image(&data) else {
+            self.error = Some(trf("{} has no application image to send over Bluetooth.", &[&board.file]));
+            return;
+        };
+        let dir = self.paths.cache_dir.join("firmware-update");
+        let image = dir.join(format!("{}-{version}.bin", board.env));
+        // One image at a time: the daemon reads the whole file when it starts
+        // sending, so earlier ones are done with.
+        let _ = std::fs::remove_dir_all(&dir);
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or_default();
+        let req = FirmwareRequest {
+            image: image.clone(),
+            env: board.env.clone(),
+            version: version.clone(),
+            sha256: release::sha256_hex(app),
+            id,
+        };
+        let sent = std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&image, app))
+            .and_then(|()| ipc::save_firmware_request(&self.paths, &req))
+            .and_then(|()| ipc::send_command(&self.paths, &AppCommand::FirmwareUpdate));
+        if let Err(e) = sent {
+            self.error = Some(trf("Couldn't hand the firmware to Clawdmeter. {}", &[&crate::errors::io_message(&e)]));
+            return;
+        }
+        self.flashing = true;
+        self.bt_request = Some((id, Instant::now()));
+        self.bt_seen_at = None;
+        let name = self.live.as_ref().and_then(|s| s.device_name.clone()).unwrap_or_else(|| "Clawdmeter".into());
+        self.log = vec![
+            format!("Bluetooth: {name}"),
+            trf(
+                "{} ({} MB of firmware), checksum verified",
+                &[&board.file, &format!("{:.1}", app.len() as f32 / 1_048_576.)],
+            ),
+            tr("Asking the board to start…").into(),
+        ];
+        cx.notify();
+    }
+
+    /// A window opened while the tray is still on a Bluetooth update (the
+    /// last window was closed mid-way) follows that update instead of
+    /// offering another.
+    fn adopt_running_update(&mut self) {
+        let Some(u) = self.live.as_ref().and_then(|s| s.firmware_update.clone()).filter(|u| u.running()) else {
+            return;
+        };
+        self.via = Via::Bluetooth;
+        self.step = Step::Flash;
+        self.flashing = true;
+        self.error = None;
+        self.bt_request = Some((u.id, Instant::now()));
+        self.bt_state = None;
+        self.bt_reinstall = false;
+        self.bt_seen_at = Some(Instant::now());
+        self.progress = u.fraction();
+        self.log = vec![trf("Installing {} over Bluetooth…", &[&u.version])];
+    }
+
+    /// Follow the tray's progress on the Bluetooth update.
+    fn follow_bluetooth(&mut self, cx: &mut Context<Self>) {
+        let Some((id, sent)) = self.bt_request else { return };
+        if !self.flashing {
+            return;
+        }
+        let update = self.live.as_ref().and_then(|s| s.firmware_update.clone()).filter(|u| u.id == id);
+        let Some(u) = update else {
+            let error = match self.bt_seen_at {
+                None if sent.elapsed() > BT_PICKUP => {
+                    tr("Clawdmeter didn't start the update. Check that it's running and the board is connected, then retry.")
+                }
+                Some(t) if t.elapsed() > BT_LOST => {
+                    tr("Clawdmeter stopped reporting the update. Check that it's running. Unless the update finished, the board keeps the firmware it had.")
+                }
+                _ => return,
+            };
+            self.flashing = false;
+            self.error = Some(error.into());
+            self.log.push(tr("Installation stopped.").into());
+            return;
+        };
+        self.bt_seen_at = Some(Instant::now());
+        self.progress = u.fraction();
+        if self.bt_state.as_deref() != Some(u.state.as_str()) {
+            match u.state.as_str() {
+                "confirming" => self.log.push(tr("Waiting for the update to be allowed on the board…").into()),
+                "sending" => self.log.push(tr("Sending firmware over Bluetooth…").into()),
+                "verifying" => self.log.push(tr("Checking the firmware on the board…").into()),
+                "restarting" => self.log.push(tr("Restarting the board…").into()),
+                _ => {}
+            }
+            self.bt_state = Some(u.state.clone());
+        }
+        match u.state.as_str() {
+            "done" => {
+                self.flashing = false;
+                self.progress = 1.;
+                self.bt_reinstall = u.reinstall;
+                self.log.push(if u.reinstall {
+                    trf("The board runs {}, as it did before.", &[&u.version])
+                } else {
+                    trf("Firmware installed: the board runs {}", &[&u.version])
+                });
+                self.step = Step::Done;
+                cx.emit(FlashEvent::Flashed);
+            }
+            "failed" => {
+                self.flashing = false;
+                self.log.push(tr("Installation stopped.").into());
+                self.error = Some(
+                    u.error.map(|e| crate::i18n::core_message(&e)).unwrap_or_else(|| tr("The update stopped.").into()),
+                );
+            }
+            _ => {}
+        }
+    }
+
     /// One step back (the wizard's Back). False at the first step.
     pub fn back(&mut self) -> bool {
         match self.step {
             Step::Connect => return false,
             Step::Identify | Step::Done => self.restart(),
+            Step::Firmware if self.via == Via::Bluetooth => self.restart(),
             Step::Firmware => self.step = Step::Identify,
             Step::Flash if !self.flashing => self.step = Step::Firmware,
             Step::Flash => {}
@@ -706,12 +961,19 @@ impl FlasherView {
         self.info = None;
         self.chip = None;
         self.candidates.clear();
+        self.shown = 0;
+        self.show_all = false;
         self.pick = None;
         self.image = None;
         self.error = None;
         self.log.clear();
         self.progress = 0.;
         self.ticks = 0;
+        self.via = Via::Usb;
+        self.bt_request = None;
+        self.bt_state = None;
+        self.bt_reinstall = false;
+        self.bt_seen_at = None;
     }
 
     // --------------------------------------------------------------- views
@@ -775,6 +1037,15 @@ impl FlasherView {
 
     fn connect_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         let shop_open = self.shop;
+        // A board on Bluetooth that takes updates needs no cable: the
+        // Bluetooth card leads, and USB is the other way. Plugging one in
+        // still takes over, as always.
+        let bluetooth = self.mode == FlashMode::Page && self.bluetooth_board().is_some();
+        let (title, usb) = if bluetooth {
+            (tr("Update your board"), tr("Or connect the board with a USB data cable. A charge-only cable won't work."))
+        } else {
+            (tr("Connect your board"), tr("Connect the board with a USB data cable. A charge-only cable won't work."))
+        };
         let mut d = div()
             .flex()
             .flex_col()
@@ -782,14 +1053,17 @@ impl FlasherView {
             .gap(px(12.))
             .pt(px(18.))
             .child(clawd(4.))
-            .child(div().font_family(FONT_DISPLAY).text_size(px(22.)).child(tr("Connect your board")))
-            .child(
-                div()
-                    .max_w(px(420.))
-                    .text_center()
-                    .child(para(t, tr("Connect the board with a USB data cable. A charge-only cable won't work."))),
-            )
-            .child(pill(t, tr("Waiting for USB"), Tone::Accent))
+            .child(div().font_family(FONT_DISPLAY).text_size(px(22.)).child(title));
+        // Without Bluetooth, the line about it (older firmware, a one-slot
+        // board) goes under the USB prompt instead.
+        let card = if self.mode == FlashMode::Page { self.bluetooth_card(t, cx) } else { None };
+        let (card_first, card_last) = if bluetooth { (card, None) } else { (None, card) };
+        if let Some(c) = card_first {
+            d = d.child(div().w_full().pb(px(4.)).child(c));
+        }
+        d = d
+            .child(div().max_w(px(420.)).text_center().child(para(t, usb)))
+            .child(pill(t, tr("Waiting for USB"), if bluetooth { Tone::Plain } else { Tone::Accent }))
             .child(
                 div()
                     .id("shop-toggle")
@@ -811,7 +1085,89 @@ impl FlasherView {
         if let Some(p) = self.source_problem(t, cx) {
             d = d.child(div().w_full().pt(px(8.)).child(p));
         }
+        if let Some(c) = card_last {
+            d = d.child(div().w_full().pt(px(8.)).child(c));
+        }
         d
+    }
+
+    /// tr("Update over Bluetooth") for a connected board that takes updates;
+    /// a line saying why not for one that doesn't.
+    fn bluetooth_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let live = self.live.as_ref().filter(|s| s.link == "connected")?;
+        let Some((env, have)) = self.bluetooth_board() else {
+            let why = match live.device_ota {
+                Some(false) if live.device_ota_slot.unwrap_or(0) > 0 => {
+                    tr("The board's firmware is newer than this app's Bluetooth updates. Update Clawdmeter on this computer first, or install over USB.")
+                }
+                Some(false) => tr("The connected board updates over USB only."),
+                // Firmware from before Bluetooth updates: no INFO.
+                None => tr("Install the latest firmware over USB once, and later updates can come over Bluetooth."),
+                Some(true) => return None,
+            };
+            return Some(div().flex().justify_center().child(caption(t, why)).into_any_element());
+        };
+        let latest = self.source.as_ref().and_then(|s| s.as_ref().ok()).map(Source::version).unwrap_or_default();
+        let info = boards::board(&env);
+        let name = info.map(|b| b.name.to_owned()).unwrap_or_else(|| env.clone());
+        // No Bluetooth install that may go backwards (an older release, or
+        // any over a local build): it may predate Bluetooth updates, and the
+        // board would come back without INFO (USB only, and a restart check
+        // that can't tell it went fine).
+        let (text, action) = match release_offer(&latest, &have) {
+            Offer::Update => (
+                trf("{} is connected over Bluetooth and runs {}. {} can be installed without a cable.", &[&name, &have, &latest]),
+                Some((trf("Update to {}", &[&latest]), ButtonKind::Primary)),
+            ),
+            Offer::Reinstall => (
+                trf("{} is connected over Bluetooth and already runs {}.", &[&name, &have]),
+                Some((trf("Reinstall {}", &[&latest]), ButtonKind::Small)),
+            ),
+            Offer::Older => (
+                trf("{} is connected over Bluetooth and runs {}, which is newer than the latest release, {}. To go back to {}, install it over USB.", &[&name, &have, &latest, &latest]),
+                None,
+            ),
+            Offer::Local => (
+                trf("{} is connected over Bluetooth and runs a local build ({}). To install {}, use USB.", &[&name, &have, &latest]),
+                None,
+            ),
+        };
+        let me = cx.entity().downgrade();
+        Some(
+            card(t)
+                .flex_row()
+                .items_center()
+                .gap(px(16.))
+                .child(match info {
+                    Some(b) => board_art(b, 96., 84.).into_any_element(),
+                    None => clawd(3.).into_any_element(),
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        // Let the column shrink below its text's one-line
+                        // width, so the sentence wraps inside the card.
+                        .min_w_0()
+                        .gap(px(8.))
+                        .child(div().font_family(FONT_DISPLAY).text_size(px(17.)).child(tr("Update over Bluetooth")))
+                        .child(para(t, text))
+                        .when_some(action, |d, (label, kind)| {
+                            d.child(div().flex().child(button(
+                                t,
+                                "bluetooth-update",
+                                label,
+                                kind,
+                                true,
+                                move |_, _, cx| {
+                                    let _ = me.update(cx, |v, cx| v.update_over_bluetooth(cx));
+                                },
+                            )))
+                        }),
+                )
+                .into_any_element(),
+        )
     }
 
     fn identify_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> gpui::Div {
@@ -857,7 +1213,10 @@ impl FlasherView {
             (Some(_), _) if up_to_date => {
                 trf("Firmware is up to date ({}). Continue, or reinstall if needed.", &[&latest])
             }
-            (Some(_), _) => tr("Board identified from its Clawdmeter firmware.").to_string(),
+            (Some(i), _) if self.pick.as_deref() == Some(i.env.as_str()) => {
+                tr("Identified from its Clawdmeter firmware. Wrong board? Pick the one on your desk.").to_string()
+            }
+            (Some(_), _) => tr("It gets the firmware you picked, not the one it runs now.").to_string(),
             (None, 1) => tr("One board in this release matches the detected chip.").to_string(),
             (None, n) if n > 1 => trf("{} boards match this chip. Select the model on your desk.", &[&n]),
             _ => String::new(),
@@ -868,7 +1227,8 @@ impl FlasherView {
         let manifest = self.source.as_ref().and_then(|s| s.as_ref().ok()).map(|s| s.manifest().clone());
         // Four even columns fit both the page and the wizard; more wrap.
         let mut grid = div().grid().grid_cols(4).gap(px(10.));
-        for (i, env) in self.candidates.clone().into_iter().enumerate() {
+        let (visible, unfolded, past_fold) = self.fold();
+        for (i, env) in self.candidates.clone().into_iter().take(visible).enumerate() {
             let info = boards::board(&env);
             // Our short names read better side by side than the manifest's
             // full ones; unknown envs fall back to the manifest.
@@ -916,6 +1276,32 @@ impl FlasherView {
             );
         }
         d = d.child(grid);
+        // The rest of the boards with this chip, folded: a board that reports
+        // the wrong env can still get the right firmware.
+        let more = self.candidates.len().saturating_sub(self.shown);
+        if more > 0 && !(unfolded && past_fold) {
+            let label = if unfolded {
+                tr("Show fewer boards").to_string()
+            } else if more == 1 {
+                tr("Not this board? Show 1 more for this chip").to_string()
+            } else {
+                trf("Not this board? Show {} more for this chip", &[&more])
+            };
+            d = d.child(
+                div()
+                    .id("show-all")
+                    .debug_selector(|| "show-all".into())
+                    .text_size(px(13.))
+                    .text_color(t.accent)
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(t.focus))
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.show_all = !v.show_all;
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
         let (me1, me2) = (cx.entity().downgrade(), cx.entity().downgrade());
         // In setup, an up-to-date board moves straight on; flashing it again
         // stays possible.
@@ -1044,7 +1430,10 @@ impl FlasherView {
                 vec![
                     (tr("File"), board.as_ref().map(|b| b.file.clone()).unwrap_or_default().into()),
                     (tr("Source"), from),
-                    ("USB", self.port.clone().unwrap_or_default().into()),
+                    match self.via {
+                        Via::Usb => ("USB", self.port.clone().unwrap_or_default().into()),
+                        Via::Bluetooth => (tr("Connection"), "Bluetooth".into()),
+                    },
                 ],
             )));
         }
@@ -1068,14 +1457,17 @@ impl FlasherView {
                     }))
                 }))
                 .child(button(t, "flash", trf("Install {}", &[&ver]), ButtonKind::Primary, ready, move |_, _, cx| {
-                    let _ = me2.update(cx, |v, cx| v.start_flash(cx));
+                    let _ = me2.update(cx, |v, cx| v.install(cx));
                 })),
         )
     }
 
     fn flash_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let confirming = self.via == Via::Bluetooth && self.bt_state.as_deref() == Some("confirming");
         let title = if self.error.is_some() {
             tr("Firmware installation failed")
+        } else if confirming {
+            tr("Allow the update on the board")
         } else if self.flashing {
             tr("Writing firmware")
         } else {
@@ -1111,8 +1503,49 @@ impl FlasherView {
             )
             .child(bar(t, self.progress, if self.step == Step::Done { t.ok } else { t.accent }))
             .child(log)
-            .child(caption(t, tr("Keep the USB cable connected until installation finishes.")));
+            .child(caption(
+                t,
+                match self.via {
+                    Via::Usb => tr("Keep the USB cable connected until installation finishes."),
+                    // As short as the USB line: a caption that wraps here
+                    // leaves the progress bar above it unpainted (GPUI 0.2
+                    // resolves the bar's relative width against the column's
+                    // text-measuring pass).
+                    Via::Bluetooth => tr("Keep the board on and nearby until installation finishes."),
+                },
+            ));
+        if confirming && self.flashing {
+            d = d.child(notice(
+                t,
+                Tone::Accent,
+                tr("The board asks before installing anything: tap its screen, or press one of its buttons twice."),
+            ));
+        }
+        // Cancel stops the transfer; once the board has the whole image and
+        // checks it, there's nothing left to stop.
+        let checking = matches!(self.bt_state.as_deref(), Some("verifying" | "restarting"));
+        if self.via == Via::Bluetooth && self.flashing && !checking {
+            let paths = self.paths.clone();
+            d = d.child(div().flex().child(button(
+                t,
+                "cancel",
+                tr("Cancel"),
+                ButtonKind::Small,
+                true,
+                move |_, _, _| {
+                    if let Err(e) = ipc::send_command(&paths, &AppCommand::CancelFirmwareUpdate) {
+                        log::warn!("cancel-firmware-update: {e}");
+                    }
+                },
+            )));
+        }
+        // Why it stopped (the page's own notice skips this step).
+        if let (Some(e), false) = (&self.error, self.flashing) {
+            d = d.child(notice(t, Tone::Bad, e.clone()));
+        }
         if self.error.is_some() && !self.flashing {
+            // A run picked up from the tray has no image here to send again.
+            let can_retry = self.via == Via::Usb || self.image_ready();
             let (me1, me2) = (cx.entity().downgrade(), cx.entity().downgrade());
             d = d.child(
                 div()
@@ -1125,9 +1558,11 @@ impl FlasherView {
                             cx.notify();
                         });
                     }))
-                    .child(button(t, "retry", tr("Retry"), ButtonKind::Primary, true, move |_, _, cx| {
-                        let _ = me2.update(cx, |v, cx| v.start_flash(cx));
-                    })),
+                    .when(can_retry, |d| {
+                        d.child(button(t, "retry", tr("Retry"), ButtonKind::Primary, true, move |_, _, cx| {
+                            let _ = me2.update(cx, |v, cx| v.install(cx));
+                        }))
+                    }),
             );
         }
         d
@@ -1142,7 +1577,17 @@ impl FlasherView {
             .gap(px(12.))
             .pt(px(12.))
             .child(clawd(4.))
-            .child(div().font_family(FONT_DISPLAY).text_size(px(22.)).child(tr("Firmware installed")))
+            .child(div().font_family(FONT_DISPLAY).text_size(px(22.)).child(if self.bt_reinstall {
+                tr("Firmware reinstalled")
+            } else {
+                tr("Firmware installed")
+            }))
+            .when(self.bt_reinstall, |d| {
+                d.child(div().max_w(px(440.)).text_center().child(para(
+                    t,
+                    tr("The board runs the version it ran before. That's all Clawdmeter can check: a copy that didn't take reads the same."),
+                )))
+            })
             .child(div().max_w(px(440.)).text_center().child(para(
                 t,
                 if self.connected {
@@ -1213,6 +1658,61 @@ impl Render for FlasherView {
     }
 }
 
+/// What the Bluetooth card offers for the latest release against the version
+/// the board runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Offer {
+    /// The release is newer.
+    Update,
+    /// The board runs the release already (or the two can't be ordered).
+    Reinstall,
+    /// The board runs something newer than the release (an rc, a newer
+    /// build): no Bluetooth install offered.
+    Older,
+    /// The board's version isn't a release (`dev`, a local build): nothing
+    /// to compare with, as for the update nudge, so no Bluetooth install.
+    Local,
+}
+
+fn release_offer(latest: &str, have: &str) -> Offer {
+    use clawdmeter_flash::manifest::is_newer;
+    if !have.trim_start_matches(['v', 'V']).starts_with(|c: char| c.is_ascii_digit()) {
+        Offer::Local
+    } else if is_newer(latest, have) {
+        Offer::Update
+    } else if is_newer(have, latest) {
+        Offer::Older
+    } else {
+        Offer::Reinstall
+    }
+}
+
+/// What to offer when the firmware named `env`: that board, then the boards
+/// built from the same firmware folder (`boards::firmware_folder`: the
+/// portrait/landscape and LCD-2.1/2.8C mix-ups), then every other image for
+/// the same chip and flash size. Returns the list and how many come before the
+/// "Show more" fold (the board and its siblings).
+fn firmware_candidates(manifest: &Manifest, env: &str) -> (Vec<String>, usize) {
+    let family = boards::firmware_folder(env);
+    let mut out = vec![env.to_owned()];
+    out.extend(
+        manifest
+            .boards
+            .iter()
+            .filter(|b| b.env != env && boards::firmware_folder(&b.env) == family)
+            .map(|b| b.env.clone()),
+    );
+    let shown = out.len();
+    if let Some(me) = manifest.board(env) {
+        for b in manifest.candidates(&me.chip, me.flash_mb()) {
+            if !out.contains(&b.env) {
+                out.push(b.env.clone());
+            }
+        }
+    }
+    (out, shown)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::Mutex;
@@ -1226,6 +1726,8 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct FakeBoard {
         flashed: Mutex<Option<(String, usize, String)>>,
+        /// What `info` answers; `None` is a board without Clawdmeter.
+        reports: Mutex<Option<FirmwareInfo>>,
     }
 
     impl FlashHardware for FakeBoard {
@@ -1233,7 +1735,7 @@ pub(crate) mod tests {
             vec!["/dev/fake0".into()]
         }
         fn probe_info(&self, _port: &str) -> Option<FirmwareInfo> {
-            None
+            self.reports.lock().unwrap().clone()
         }
         fn probe_chip(&self, _port: &str) -> Result<ChipInfo, DeviceError> {
             Ok(ChipInfo { chip: "esp32s3".into(), flash_mb: Some(16), mac: None, features: vec![] })
@@ -1261,12 +1763,12 @@ pub(crate) mod tests {
         let rel = root.join("release");
         std::fs::create_dir_all(&rel).unwrap();
         let image = vec![0xA5u8; 4096];
-        std::fs::write(rel.join("waveshare_amoled_18-v1.9.0.bin"), &image).unwrap();
+        std::fs::write(rel.join("waveshare_amoled_18-v2.9.0.bin"), &image).unwrap();
         let sha = release::sha256_hex(&image);
         let manifest = format!(
-            r#"{{"version":"1.9.0","boards":[
-              {{"env":"waveshare_amoled_216","chip":"esp32s3","flash_size":"8MB","display_name":"2.16","file":"waveshare_amoled_216-v1.9.0.bin","sha256":"00"}},
-              {{"env":"waveshare_amoled_18","chip":"esp32s3","flash_size":"16MB","display_name":"1.8","file":"waveshare_amoled_18-v1.9.0.bin","sha256":"{sha}"}},
+            r#"{{"version":"2.9.0","boards":[
+              {{"env":"waveshare_amoled_216","chip":"esp32s3","flash_size":"8MB","display_name":"2.16","file":"waveshare_amoled_216-v2.9.0.bin","sha256":"00"}},
+              {{"env":"waveshare_amoled_18","chip":"esp32s3","flash_size":"16MB","display_name":"1.8","file":"waveshare_amoled_18-v2.9.0.bin","sha256":"{sha}"}},
               {{"env":"waveshare_amoled_216_c6","chip":"esp32c6","flash_size":"16MB","display_name":"C6","file":"c6.bin","sha256":"00"}}]}}"#
         );
         std::fs::write(rel.join("manifest.json"), manifest).unwrap();
@@ -1278,6 +1780,15 @@ pub(crate) mod tests {
         let b = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} isn't on screen"));
         cx.simulate_click(b.center(), Modifiers::none());
         cx.run_until_parked();
+    }
+
+    #[test]
+    fn local_release_cannot_bypass_the_version_check() {
+        let (path, _) = release_dir("incompatible");
+        std::fs::write(&path, r#"{"version":"v3.0.0","boards":[]}"#).unwrap();
+        assert!(matches!(load_local(&path, "2.9.0"), Err((msg, false)) if msg.contains("Update Clawdmeter first")));
+        std::fs::write(&path, r#"{"version":"2.bad.0","boards":[]}"#).unwrap();
+        assert!(load_local(&path, "2.9.0").is_err());
     }
 
     #[gpui::test]
@@ -1324,7 +1835,213 @@ pub(crate) mod tests {
             Some(("/dev/fake0".to_string(), 4096, "waveshare_amoled_18".to_string()))
         );
         let rec = ipc::load_firmware_record(&paths).unwrap();
-        assert_eq!((rec.env.as_str(), rec.ver.as_str()), ("waveshare_amoled_18", "1.9.0"));
+        assert_eq!((rec.env.as_str(), rec.ver.as_str()), ("waveshare_amoled_18", "2.9.0"));
+        let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
+    /// A merged image: partition table at 0x8000 naming app0 at 0x10000,
+    /// and an app image there.
+    fn merged_image(app: &[u8]) -> Vec<u8> {
+        let mut image = vec![0xFF; 0x10000];
+        let mut entry = vec![0xAA, 0x50, 0x00, 0x10];
+        entry.extend(0x10000u32.to_le_bytes());
+        entry.extend(0x330000u32.to_le_bytes());
+        entry.resize(32, 0);
+        image[0x8000..0x8020].copy_from_slice(&entry);
+        image.extend(app);
+        image
+    }
+
+    fn write_live(paths: &Paths, update: Option<ipc::UpdateSnapshot>) {
+        let snap = StatusSnapshot {
+            updated_at: clawdmeter_core::unix_now(),
+            link: "connected".into(),
+            device_name: Some("Clawdmeter".into()),
+            device_env: Some("waveshare_amoled_18".into()),
+            device_ver: Some("v2.9.0".into()),
+            device_ota: Some(true),
+            firmware_update: update,
+            ..Default::default()
+        };
+        ipc::write_status(paths, &snap).unwrap();
+    }
+
+    #[gpui::test]
+    fn v3_desktop_updates_a_v2_9_board_over_bluetooth(cx: &mut TestAppContext) {
+        let (manifest, paths) = release_dir("bluetooth");
+        let app: Vec<u8> = std::iter::once(0xE9).chain((0..5000u32).map(|i| i as u8)).collect();
+        let merged = merged_image(&app);
+        let rel = manifest.parent().unwrap();
+        std::fs::write(rel.join("waveshare_amoled_18-v3.0.0.bin"), &merged).unwrap();
+        let text = std::fs::read_to_string(&manifest).unwrap().replace("2.9.0", "3.0.0");
+        let old_sha = release::sha256_hex(&vec![0xA5u8; 4096]);
+        std::fs::write(&manifest, text.replace(&old_sha, &release::sha256_hex(&merged))).unwrap();
+        write_live(&paths, None);
+
+        // No USB board on this fake: only the Bluetooth path can move on.
+        struct NoUsb;
+        impl FlashHardware for NoUsb {
+            fn ports(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn probe_info(&self, _: &str) -> Option<FirmwareInfo> {
+                None
+            }
+            fn probe_chip(&self, _: &str) -> Result<ChipInfo, DeviceError> {
+                Err(DeviceError::Disconnected)
+            }
+            fn flash(
+                &self,
+                _: &str,
+                _: &[u8],
+                _: &BoardImage,
+                _: &mut dyn FnMut(FlashProgress),
+            ) -> Result<(), DeviceError> {
+                panic!("nothing goes over USB here")
+            }
+        }
+        let p = paths.clone();
+        let (view, cx) = cx.add_window_view(move |_, cx| {
+            let mut v = FlasherView::with_hardware(p, None, Arc::new(NoUsb), cx);
+            v.source = Some(load_local(&manifest, "3.0.0"));
+            v.requested = true;
+            v.set_active(true, cx);
+            v
+        });
+        cx.executor().advance_clock(REFRESH * 2);
+        view.read_with(cx, |v, _| {
+            let (_, installed) = v.bluetooth_board().unwrap();
+            assert_eq!(installed, "v2.9.0");
+            assert_eq!(release_offer("v3.0.0", &installed), Offer::Update);
+        });
+        click(cx, "bluetooth-update");
+        view.read_with(cx, |v, _| {
+            assert!(v.step == Step::Firmware);
+            assert_eq!(v.via(), Via::Bluetooth);
+            assert_eq!(v.pick.as_deref(), Some("waveshare_amoled_18"));
+            assert!(
+                v.image_ready(),
+                "image read and checksum-verified: {:?}",
+                v.image.as_ref().map(|r| r.as_ref().err())
+            );
+        });
+
+        click(cx, "flash");
+        let req = ipc::load_firmware_request(&paths).expect("request left for the tray");
+        assert_eq!(std::fs::read(&req.image).unwrap(), app, "the app image, not the merged one");
+        assert_eq!(req.sha256, release::sha256_hex(&app));
+        assert_eq!((req.env.as_str(), req.version.as_str()), ("waveshare_amoled_18", "v3.0.0"));
+        assert_eq!(ipc::take_commands(&paths), vec![AppCommand::FirmwareUpdate]);
+        view.read_with(cx, |v, _| assert!(v.step == Step::Flash && v.flashing()));
+
+        // Another request's result doesn't count; this one's progress does.
+        let snap = |id: u64, state: &str, done: u32| ipc::UpdateSnapshot {
+            id,
+            state: state.into(),
+            version: "v3.0.0".into(),
+            done,
+            total: 100,
+            error: None,
+            reinstall: false,
+        };
+        write_live(&paths, Some(snap(req.id + 1, "done", 100)));
+        cx.executor().advance_clock(REFRESH * 2);
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!(v.step == Step::Flash, "a stale result is ignored"));
+        write_live(&paths, Some(snap(req.id, "confirming", 0)));
+        cx.executor().advance_clock(REFRESH * 2);
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.bt_state.as_deref(), Some("confirming"));
+            assert!(v.log.iter().any(|l| l.contains("allowed on the board")), "log: {:?}", v.log);
+        });
+        write_live(&paths, Some(snap(req.id, "sending", 40)));
+        cx.executor().advance_clock(REFRESH * 2);
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!((v.progress - 0.4).abs() < 1e-6, "progress {}", v.progress));
+        write_live(&paths, Some(snap(req.id, "done", 100)));
+        cx.executor().advance_clock(REFRESH * 2);
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(v.step == Step::Done, "log: {:?}, error: {:?}", v.log, v.error);
+            assert!(!v.flashing());
+        });
+        let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
+    #[gpui::test]
+    fn a_reopened_window_follows_the_running_update(cx: &mut TestAppContext) {
+        let (manifest, paths) = release_dir("bluetooth-adopt");
+        let running = |state: &str, done: u32| ipc::UpdateSnapshot {
+            id: 77,
+            state: state.into(),
+            version: "v2.9.0".into(),
+            done,
+            total: 100,
+            error: None,
+            reinstall: false,
+        };
+        write_live(&paths, Some(running("sending", 30)));
+        let p = paths.clone();
+        let hw: Arc<dyn FlashHardware> = Arc::new(FakeBoard::default());
+        let (view, cx) = cx.add_window_view(move |_, cx| {
+            let mut v = FlasherView::with_hardware(p, Some(manifest.clone()), hw, cx);
+            v.set_active(true, cx);
+            v
+        });
+        cx.executor().advance_clock(REFRESH);
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(v.step == Step::Flash && v.flashing(), "follows it, doesn't offer another");
+            assert_eq!(v.via(), Via::Bluetooth);
+            assert!((v.progress - 0.3).abs() < 1e-6);
+        });
+        write_live(&paths, Some(running("done", 100)));
+        cx.executor().advance_clock(REFRESH * 2);
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!(v.step == Step::Done));
+        let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
+    #[gpui::test]
+    fn a_failed_bluetooth_update_says_why(cx: &mut TestAppContext) {
+        let (manifest, paths) = release_dir("bluetooth-fail");
+        let app = vec![0xE9u8, 1, 2, 3];
+        let merged = merged_image(&app);
+        let rel = manifest.parent().unwrap();
+        std::fs::write(rel.join("waveshare_amoled_18-v2.9.0.bin"), &merged).unwrap();
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        let old_sha = release::sha256_hex(&vec![0xA5u8; 4096]);
+        std::fs::write(&manifest, text.replace(&old_sha, &release::sha256_hex(&merged))).unwrap();
+        write_live(&paths, None);
+        let p = paths.clone();
+        let hw: Arc<dyn FlashHardware> = Arc::new(FakeBoard::default());
+        let (view, cx) = cx.add_window_view(move |_, cx| {
+            let mut v = FlasherView::with_hardware(p, Some(manifest.clone()), hw, cx);
+            v.set_active(true, cx);
+            v
+        });
+        // Tick once so the status is read, before the fake USB port shows up.
+        cx.executor().advance_clock(REFRESH);
+        click(cx, "bluetooth-update");
+        click(cx, "flash");
+        let req = ipc::load_firmware_request(&paths).unwrap();
+        write_live(
+            &paths,
+            Some(ipc::UpdateSnapshot {
+                id: req.id,
+                state: "failed".into(),
+                version: "v2.9.0".into(),
+                error: Some("The firmware arrived damaged (checksum mismatch).".into()),
+                ..Default::default()
+            }),
+        );
+        cx.executor().advance_clock(REFRESH * 2);
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(v.step == Step::Flash && !v.flashing());
+            assert_eq!(v.error.as_deref(), Some("The firmware arrived damaged (checksum mismatch)."));
+        });
         let _ = std::fs::remove_dir_all(&paths.home);
     }
 
@@ -1342,7 +2059,7 @@ pub(crate) mod tests {
         click(cx, "board-1");
         click(cx, "continue");
         view.read_with(cx, |v, _| match &v.image {
-            Some(Err(e)) => assert_eq!(e, "Place waveshare_amoled_216-v1.9.0.bin in the same folder as manifest.json."),
+            Some(Err(e)) => assert_eq!(e, "Place waveshare_amoled_216-v2.9.0.bin in the same folder as manifest.json."),
             other => {
                 panic!("expected a missing-file error, got {:?}", other.as_ref().map(|r| r.as_ref().map(Vec::len)))
             }
@@ -1350,5 +2067,161 @@ pub(crate) mod tests {
         click(cx, "flash");
         view.read_with(cx, |v, _| assert!(v.step == Step::Firmware, "disabled Flash does nothing"));
         let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
+    fn family_manifest() -> Manifest {
+        Manifest::parse(
+            r#"{"version":"2.7.0","boards":[
+              {"env":"waveshare_lcd_4","chip":"esp32s3","flash_size":"16MB","display_name":"LCD 4","file":"a.bin","sha256":"00"},
+              {"env":"waveshare_lcd_21","chip":"esp32s3","flash_size":"16MB","display_name":"LCD 2.1","file":"b.bin","sha256":"00"},
+              {"env":"waveshare_amoled_132","chip":"esp32s3","flash_size":"8MB","display_name":"1.32","file":"c.bin","sha256":"00"},
+              {"env":"waveshare_lcd_28c","chip":"esp32s3","flash_size":"16MB","display_name":"LCD 2.8C","file":"d.bin","sha256":"00"},
+              {"env":"waveshare_amoled_206","chip":"esp32s3","flash_size":"32MB","display_name":"2.06","file":"e.bin","sha256":"00"},
+              {"env":"esp32_2432s024c","chip":"esp32","flash_size":"4MB","display_name":"CYD 2.4","file":"f.bin","sha256":"00"},
+              {"env":"esp32_2432s024c_landscape","chip":"esp32","flash_size":"4MB","display_name":"CYD 2.4 L","file":"g.bin","sha256":"00"},
+              {"env":"esp32_2432s028r","chip":"esp32","flash_size":"4MB","display_name":"CYD 2.8","file":"h.bin","sha256":"00"}]}"#,
+        )
+        .unwrap()
+    }
+
+    /// The identified board, then its siblings (same firmware folder), then
+    /// the rest for that chip and flash size, smaller images included.
+    #[test]
+    fn the_bluetooth_card_never_calls_an_older_release_a_reinstall() {
+        assert_eq!(release_offer("v1.10.0", "v1.9.0"), Offer::Update);
+        assert_eq!(release_offer("v1.10.0", "dev"), Offer::Local);
+        assert_eq!(release_offer("v1.10.0", "1.10.0"), Offer::Reinstall);
+        assert_eq!(release_offer("v1.10.0", "v1.11.0-rc.1"), Offer::Older);
+        assert_eq!(release_offer("v1.10.0", "v1.10.1"), Offer::Older);
+    }
+
+    #[test]
+    fn firmware_candidates_put_siblings_before_the_fold() {
+        let m = family_manifest();
+        assert_eq!(
+            firmware_candidates(&m, "waveshare_lcd_21"),
+            (
+                vec![
+                    "waveshare_lcd_21".into(),
+                    "waveshare_lcd_28c".into(),
+                    "waveshare_lcd_4".into(),
+                    "waveshare_amoled_132".into()
+                ],
+                2
+            )
+        );
+        assert_eq!(
+            firmware_candidates(&m, "waveshare_lcd_28c"),
+            (
+                vec![
+                    "waveshare_lcd_28c".into(),
+                    "waveshare_lcd_21".into(),
+                    "waveshare_lcd_4".into(),
+                    "waveshare_amoled_132".into()
+                ],
+                2
+            )
+        );
+        assert_eq!(
+            firmware_candidates(&m, "esp32_2432s024c"),
+            (vec!["esp32_2432s024c".into(), "esp32_2432s024c_landscape".into(), "esp32_2432s028r".into()], 2)
+        );
+        // No sibling: the board alone above the fold.
+        assert_eq!(
+            firmware_candidates(&m, "waveshare_lcd_4"),
+            (
+                vec![
+                    "waveshare_lcd_4".into(),
+                    "waveshare_lcd_21".into(),
+                    "waveshare_lcd_28c".into(),
+                    "waveshare_amoled_132".into()
+                ],
+                1
+            )
+        );
+        // An env this release doesn't list keeps just itself.
+        assert_eq!(firmware_candidates(&m, "unknown_board"), (vec!["unknown_board".into()], 1));
+    }
+
+    /// A board whose firmware names the LCD-2.1 is offered the 2.8C beside it,
+    /// and the rest of its chip behind "Show more"; picking another board is
+    /// never "up to date".
+    #[gpui::test]
+    fn identified_board_can_be_overridden(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("cm-flasher-override-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let rel = root.join("release");
+        std::fs::create_dir_all(&rel).unwrap();
+        let image = vec![0xA5u8; 4096];
+        let sha = release::sha256_hex(&image);
+        for env in ["waveshare_lcd_21", "waveshare_lcd_28c", "waveshare_lcd_4"] {
+            std::fs::write(rel.join(format!("{env}-v2.7.0.bin")), &image).unwrap();
+        }
+        let entry = |env: &str| {
+            format!(
+                r#"{{"env":"{env}","chip":"esp32s3","flash_size":"16MB","display_name":"{env}","file":"{env}-v2.7.0.bin","sha256":"{sha}"}}"#
+            )
+        };
+        std::fs::write(
+            rel.join("manifest.json"),
+            format!(
+                r#"{{"version":"2.7.0","boards":[{},{},{}]}}"#,
+                entry("waveshare_lcd_4"),
+                entry("waveshare_lcd_21"),
+                entry("waveshare_lcd_28c")
+            ),
+        )
+        .unwrap();
+        let paths = Paths::under(&root);
+        let manifest = rel.join("manifest.json");
+
+        let hw = Arc::new(FakeBoard::default());
+        *hw.reports.lock().unwrap() = Some(FirmwareInfo {
+            env: "waveshare_lcd_21".into(),
+            ver: "2.7.0".into(),
+            rev: String::new(),
+            link: "ble".into(),
+        });
+        let hw2: Arc<dyn FlashHardware> = hw.clone();
+        let p = paths.clone();
+        let (view, cx) = cx.add_window_view(move |_, cx| {
+            let mut v = FlasherView::with_hardware(p, Some(manifest.clone()), hw2, cx);
+            v.set_active(true, cx);
+            v
+        });
+        cx.executor().advance_clock(REFRESH * 3);
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(v.step == Step::Identify);
+            assert_eq!(v.candidates, ["waveshare_lcd_21", "waveshare_lcd_28c", "waveshare_lcd_4"]);
+            assert_eq!(v.pick.as_deref(), Some("waveshare_lcd_21"));
+            assert!(v.up_to_date(), "same version, same board");
+        });
+        // The 2.1 and the 2.8C show; the LCD-4 waits behind "Show more".
+        assert!(cx.debug_bounds("board-0").is_some() && cx.debug_bounds("board-1").is_some());
+        assert!(cx.debug_bounds("board-2").is_none());
+        view.read_with(cx, |v, _| assert_eq!(v.fold().0, 2));
+        click(cx, "show-all");
+        assert!(cx.debug_bounds("board-2").is_some());
+        view.read_with(cx, |v, _| assert_eq!(v.fold().0, 3));
+        click(cx, "show-all");
+        view.read_with(cx, |v, _| assert_eq!(v.fold().0, 2, "Show fewer folds it again"));
+        // A pick past the fold keeps it open.
+        view.update(cx, |v, _| v.pick = Some("waveshare_lcd_4".into()));
+        view.read_with(cx, |v, _| assert_eq!(v.fold(), (3, true, true)));
+        view.update(cx, |v, _| v.pick = Some("waveshare_lcd_21".into()));
+
+        // Picking the 2.8C: not "up to date" any more, and Continue fetches its image.
+        click(cx, "board-1");
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.pick.as_deref(), Some("waveshare_lcd_28c"));
+            assert!(!v.up_to_date(), "another board's firmware is a change");
+        });
+        click(cx, "continue");
+        view.read_with(cx, |v, _| {
+            assert!(v.step == Step::Firmware);
+            assert_eq!(v.board_image().map(|b| b.env), Some("waveshare_lcd_28c".into()));
+        });
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

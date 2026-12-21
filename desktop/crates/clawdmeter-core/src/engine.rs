@@ -11,9 +11,9 @@ use chrono::{DateTime, TimeZone, Utc};
 use crate::attention::{Alert, AttentionState};
 use crate::backoff::SavedBlock;
 use crate::cadence::{heartbeat_due, AccountClock, Cadence, PollReason, Scheduler};
-use crate::config::{ButtonAction, Lang, Palette, Settings};
+use crate::config::{ButtonAction, ClockMode, DisplaySleep, Lang, Palette, QuietHours, ResetTime, Settings};
 use crate::events::{Activity, HookEvent, Signal};
-use crate::payload::{clock_fields, Payload};
+use crate::payload::{clock_fields, quiet_countdown, Payload};
 use crate::platform::Appearance;
 use crate::probe::{self, Plan as ProbePlan, Source};
 use crate::rate::{Mood, RateTracker};
@@ -118,6 +118,45 @@ pub struct EngineStatus {
     pub paused_until: Option<i64>,
     /// The shown account is being polled.
     pub polling: bool,
+    /// The newest sign of Claude working on any Claude account, as unix
+    /// seconds: now, while a Claude Code turn is running by the hook events
+    /// ([`Activity::working`]); else the latest prompt or tool hook event
+    /// or rise in an account's usage on a real poll ([`UsageMark`], the
+    /// only sign without the hooks). `None`: none seen. A replay, a failed
+    /// poll, a reading with nothing to compare and a Codex account's usage
+    /// are no sign. A reader takes any change of the value as work (the
+    /// order of two values means nothing after a step of the clock). Read
+    /// by the tray for `keep_awake = claude`; nothing is polled for it.
+    pub claude_work_at: Option<i64>,
+}
+
+/// Where a Claude account's main meter stood at its last answer, and how
+/// many probe messages have gone out since, to tell the next rise
+/// ([`UsageMark::rose`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UsageMark {
+    pct: u32,
+    /// Probe messages sent since `pct` was read (a probe that missed
+    /// counts: its message may have gone out).
+    probes: u32,
+}
+
+impl UsageMark {
+    /// Take a new reading of the meter (`probed`: a probe message was sent
+    /// for it). True when usage rose since the last reading by more than
+    /// the probes sent in between explain. The mark follows the meter
+    /// either way, so what the probes added never adds up.
+    ///
+    /// The allowance is one point for each probe: its messages are tiny,
+    /// but they are usage, and an idle account's meter ticks over on them
+    /// alone. Without it, or with one point in all, those ticks would read
+    /// as work for as long as the 5-hour window runs.
+    fn rose(&mut self, pct: u32, probed: bool) -> bool {
+        let probes = self.probes + u32::from(probed);
+        let rose = pct > self.pct.saturating_add(probes);
+        *self = UsageMark { pct, probes: 0 };
+        rose
+    }
 }
 
 /// The daemon state machine.
@@ -145,12 +184,23 @@ pub struct Engine {
     /// next write sends them as a replay. With no account left, it clears
     /// the device once instead.
     shown_changed: bool,
+    /// The shown account is the selector's pick (`al`), as last worked
+    /// out, so a change is noticed.
+    shown_auto: bool,
+    /// Only `al` changed (the same account picked another way): it goes
+    /// out at once like a device setting, so not while the numbers are
+    /// stale, as any ok write would keep the device from showing them
+    /// stale; the next poll or alert carries it then.
+    mode_changed: bool,
     /// The account whose numbers last went out as a poll, so in the
     /// device's rate math.
     polled_account: Option<PathBuf>,
     rate: RateTracker,
     /// The Claude account whose readings are in `rate`.
     rate_account: Option<PathBuf>,
+    /// The user's home, so the device's account name reads `~/.codex`
+    /// ([`Engine::set_home`]).
+    home: Option<PathBuf>,
     hooks_installed: bool,
     fresh_poll: bool,
     logged_out: bool,
@@ -173,6 +223,17 @@ pub struct Engine {
     sent_nm: Option<Option<String>>,
     /// The pace marker the device last got (`pm`).
     sent_pm: Option<u8>,
+    /// How the meters say when a window resets, as the device last got it (`rt`).
+    sent_rt: Option<u8>,
+    /// The screensaver minutes the device last got (`ss`).
+    sent_ss: Option<u8>,
+    /// Face on tap as the device last got it (`pk`).
+    sent_pk: Option<u8>,
+    /// Display sleep as the device last got it (`ds`).
+    sent_ds: Option<u8>,
+    /// The quiet hours its last `qs`/`qe` counted down to; `None` when it
+    /// got none.
+    sent_quiet: Option<QuietHours>,
     /// The button actions the device last got (`k1`, `k2`, `k3`).
     sent_k: Option<[u32; 3]>,
     /// Last `th` sent.
@@ -181,11 +242,21 @@ pub struct Engine {
     appearance: Appearance,
     /// The clock's hour format the device last got (`tf`; 0 = no clock).
     sent_tf: Option<u8>,
+    /// Whether that write carried the title clock (`t`), not just `lt`.
+    sent_clock_on: Option<bool>,
     last_event_ts: Option<i64>,
+    /// When a Claude account's usage last rose on a real poll
+    /// ([`EngineStatus::claude_work_at`]).
+    claude_rise_at: Option<i64>,
+    /// Each Claude account's meter at its last sign of work.
+    usage_marks: BTreeMap<PathBuf, UsageMark>,
     /// Latest prompt or tool activity that names no configured account.
     unattributed_activity: Option<i64>,
     /// A `claude` binary was found, so the probe can run.
     claude_found: bool,
+    /// Listed folders that don't exist: planned as the idle source, never
+    /// the probe ([`Engine::set_missing_folders`]).
+    missing_folders: Vec<PathBuf>,
     /// A new alert should chime on this computer (`desktop_chime`).
     desktop_chime_due: bool,
 }
@@ -217,9 +288,12 @@ impl Engine {
             active: None,
             auto_active: None,
             shown_changed: false,
+            shown_auto: false,
+            mode_changed: false,
             polled_account: None,
             rate: RateTracker::default(),
             rate_account: None,
+            home: None,
             hooks_installed: false,
             fresh_poll: false,
             logged_out: false,
@@ -235,15 +309,30 @@ impl Engine {
             next_meeting: None,
             sent_nm: None,
             sent_pm: None,
+            sent_rt: None,
+            sent_ss: None,
+            sent_pk: None,
+            sent_ds: None,
+            sent_quiet: None,
             sent_k: None,
             sent_th: None,
             appearance: Appearance::default(),
             sent_tf: None,
+            sent_clock_on: None,
             last_event_ts: None,
+            claude_rise_at: None,
+            usage_marks: BTreeMap::new(),
             unattributed_activity: None,
             claude_found: true,
+            missing_folders: Vec::new(),
             desktop_chime_due: false,
         }
+    }
+
+    /// The user's home folder: account names on the device (`an`) are
+    /// written under it as `~/…`, as the app writes them.
+    pub fn set_home(&mut self, home: PathBuf) {
+        self.home = Some(home);
     }
 
     /// Current settings.
@@ -262,6 +351,12 @@ impl Engine {
         self.settings.colors(self.appearance)
     }
 
+    /// The quiet hours the device counts down to (`qs`/`qe`), when display
+    /// sleep goes by them.
+    fn quiet_hours(&self) -> Option<QuietHours> {
+        (self.settings.display_sleep == DisplaySleep::QuietHours).then_some(self.settings.quiet_hours)
+    }
+
     /// Apply re-read settings (the config is re-read every few seconds).
     pub fn update_settings(&mut self, settings: Settings) {
         if settings == self.settings {
@@ -273,6 +368,7 @@ impl Engine {
             settings.config_dirs != self.settings.config_dirs || settings.codex_dirs != self.settings.codex_dirs;
         if accounts_changed {
             self.accounts.retain(|k, _| settings.config_dirs.contains(k) || settings.codex_dirs.contains(k));
+            self.usage_marks.retain(|k, _| settings.config_dirs.contains(k));
         }
         self.settings = settings;
         // A removed account leaves the automatic choice now, not at the next
@@ -286,13 +382,20 @@ impl Engine {
         // shows at once with the numbers already read for that account. They
         // go out as a replay: they aren't a new reading.
         let shown = self.shown_choice();
+        let auto = self.shows_auto_named();
         if shown != self.active {
             if let Some(a) = &shown {
                 log::info!("active plan: {}", a.display());
             }
             self.shown_changed = true;
             self.active = shown;
+        } else if auto != self.shown_auto {
+            // The same account picked another way (`al`: the selector's
+            // pick, then chosen) goes out like a device setting, so the
+            // device names it.
+            self.mode_changed |= shown.is_some();
         }
+        self.shown_auto = auto;
     }
 
     /// Whether events.log exists.
@@ -378,9 +481,15 @@ impl Engine {
         self.sent_lv = None;
         self.sent_aa = None;
         self.sent_pm = None;
+        self.sent_rt = None;
+        self.sent_ss = None;
+        self.sent_pk = None;
+        self.sent_ds = None;
+        self.sent_quiet = None;
         self.sent_k = None;
         self.sent_th = None;
         self.sent_tf = None;
+        self.sent_clock_on = None;
         // A fresh poll still waiting for its write goes out as one.
         let resend = !self.fresh_poll;
         if self.active.is_some() || self.logged_out {
@@ -393,6 +502,13 @@ impl Engine {
         if resend && self.active.is_some() && self.polled_account.is_some() && self.active != self.polled_account {
             self.shown_changed = true;
         }
+    }
+
+    /// Listed folders that don't exist (the daemon's `probe::cli_may_run`
+    /// check). The probe would create one, so these accounts follow the
+    /// idle source: its cadence, and its backoff.
+    pub fn set_missing_folders(&mut self, dirs: Vec<PathBuf>) {
+        self.missing_folders = dirs;
     }
 
     /// Whether a `claude` binary was found. Without one the probe can't run,
@@ -510,7 +626,7 @@ impl Engine {
     fn source(&self, dir: &PathBuf, now: i64) -> Source {
         let empty = AccountState::default();
         match probe::choose_source(self.accounts.get(dir).unwrap_or(&empty), self.unattributed_activity, now) {
-            Source::Probe if !self.claude_found => Source::Usage,
+            Source::Probe if !self.claude_found || self.missing_folders.contains(dir) => Source::Usage,
             s => s,
         }
     }
@@ -606,18 +722,42 @@ impl Engine {
         // that couldn't tell). The jump is neither a rise nor a reset.
         let mut rekinded: Vec<PathBuf> = Vec::new();
         for (dir, r) in results {
+            let provider = self.provider(&dir);
             let st = self.accounts.entry(dir.clone()).or_default();
             // Results without a `begin_poll` (`--once`) count as attempted now.
             if !in_flight.contains(&dir) {
                 st.last_attempt_at = Some(now);
             }
             let kind = st.last.as_ref().map(UsageReading::meter_kind);
+            let (answered, probed) = (r.result.is_ok(), r.probe != probe::ProbeRun::NotRun);
             st.record_polled(now, r);
-            if kind.is_some_and(|k| st.last.as_ref().is_some_and(|l| l.meter_kind() != k)) {
+            let rekind = kind.is_some_and(|k| st.last.as_ref().is_some_and(|l| l.meter_kind() != k));
+            if rekind {
                 rekinded.push(dir.clone());
             }
+            // A Claude account's usage that rose since its mark is Claude
+            // at work. A first reading, and a meter that now measures
+            // something else, only set the mark.
+            match st.last.as_ref().filter(|l| l.provider == Provider::Claude).map(UsageReading::session_pct) {
+                Some(pct) if answered && !rekind => {
+                    let mark = self.usage_marks.entry(dir.clone()).or_insert(UsageMark { pct, probes: 0 });
+                    if mark.rose(pct, probed) {
+                        self.claude_rise_at = Some(now);
+                    }
+                }
+                Some(pct) if answered => {
+                    self.usage_marks.insert(dir.clone(), UsageMark { pct, probes: 0 });
+                }
+                // A miss: the probe's message may still have been sent.
+                _ => {
+                    if let Some(mark) = self.usage_marks.get_mut(&dir) {
+                        mark.probes += u32::from(probed);
+                    }
+                }
+            }
             if let (Some(left), Some(e)) = (st.backoff.remaining(now), &st.last_error) {
-                log::info!("{}: {e}; not polling it for {left}s", dir.display());
+                let reason = e.diagnostic_for(provider);
+                log::info!("{}: {reason}; not polling it for {left}s", dir.display());
             }
         }
         for d in &rekinded {
@@ -655,10 +795,19 @@ impl Engine {
         let active_fresh = self.active.as_ref().is_some_and(|a| ok_dirs.contains(a));
         // A switch to numbers read earlier (the shown account dropped out,
         // or the chosen one can't be shown) still goes out at once, as a
-        // replay.
-        if self.active.is_some() && self.active != prev_active && !active_fresh {
-            self.shown_changed = true;
+        // replay. The same account picked another way (`al`: a chosen
+        // account that can't be read hands over to the selector's pick)
+        // goes out like a device setting: that account is stale by then,
+        // so it waits for the next poll or alert.
+        let auto = self.shows_auto_named();
+        if self.active.is_some() && !active_fresh {
+            if self.active != prev_active {
+                self.shown_changed = true;
+            } else if auto != self.shown_auto {
+                self.mode_changed = true;
+            }
         }
+        self.shown_auto = auto;
         if self.active.is_some() {
             self.codex_gone = false;
         }
@@ -704,10 +853,60 @@ impl Engine {
     /// automatic choice: each move between accounts is a jump in the
     /// device's rate math.
     fn shown_choice(&self) -> Option<PathBuf> {
-        let s = &self.settings;
-        let readable =
-            |d: &PathBuf| self.accounts.get(d).is_some_and(|a| a.last.is_some() && a.misses < STALE_AFTER_MISSES);
-        s.chosen_account().filter(|d| readable(d)).cloned().or_else(|| self.auto_active.clone())
+        self.shows(self.settings.chosen_account())
+    }
+
+    /// What `choice` (a listed account, or `None` for the most recent one)
+    /// would put on the device: the account while it's readable, else the
+    /// selector's pick ([`Engine::shown_choice`]).
+    fn shows(&self, choice: Option<&PathBuf>) -> Option<PathBuf> {
+        choice.filter(|d| self.readable(d)).cloned().or_else(|| self.auto_active.clone())
+    }
+
+    /// Whether `choice` would show the most recent account: it is that
+    /// choice (`None`), or a chosen account that can't be read.
+    fn shows_auto(&self, choice: Option<&PathBuf>) -> bool {
+        choice.is_none_or(|d| !self.readable(d))
+    }
+
+    /// `al` as the device gets it: whether the shown account is the latest
+    /// active one, with two or more accounts (with one nothing is named, so
+    /// a change there is nothing to send).
+    fn shows_auto_named(&self) -> bool {
+        self.settings.accounts().nth(1).is_some() && self.shows_auto(self.settings.chosen_account())
+    }
+
+    /// An account with a reading whose last [`STALE_AFTER_MISSES`] polls
+    /// didn't all miss.
+    fn readable(&self, d: &PathBuf) -> bool {
+        self.accounts.get(d).is_some_and(|a| a.last.is_some() && a.misses < STALE_AFTER_MISSES)
+    }
+
+    /// The choice the board's "Next account" button saves: the next one after
+    /// the current choice in the order the Overview's drop-down lists them,
+    /// the most recent account (`None`) then each account in
+    /// [`Settings::accounts`] order, round again. A choice the device would
+    /// show just as it shows now (the same account, picked the same way:
+    /// `al`) is passed over, and so is an account that can't be read, so
+    /// every press shows a change. While the shown numbers are stale `al`
+    /// doesn't count: a change of it alone waits for the next poll
+    /// ([`Engine::next_write`]), so the press goes on to another account.
+    /// `None` when none would.
+    pub fn next_device_account(&self, now: i64) -> Option<Option<PathBuf>> {
+        let accounts: Vec<&PathBuf> = self.settings.accounts().map(|(d, _)| d).collect();
+        if accounts.len() < 2 {
+            return None;
+        }
+        let choices: Vec<Option<&PathBuf>> = std::iter::once(None).chain(accounts.into_iter().map(Some)).collect();
+        let current = self.settings.chosen_account();
+        let start = choices.iter().position(|c| *c == current).unwrap_or(0);
+        let stale = self.stale(now);
+        let looks = |c: Option<&PathBuf>| (self.shows(c), !stale && self.shows_auto(c));
+        let shown = looks(current);
+        (1..choices.len())
+            .map(|i| choices[(start + i) % choices.len()])
+            .find(|&c| c.is_none_or(|d| self.readable(d)) && looks(c) != shown)
+            .map(|c| c.cloned())
     }
 
     fn active_state(&self) -> Option<&AccountState> {
@@ -739,25 +938,42 @@ impl Engine {
         let aa = self.settings.attention_anim.seconds();
         // Quiet hours by the host's wall clock.
         let minute = ((now + host.utc_offset_secs).rem_euclid(86_400) / 60) as u32;
-        let vo = match self.settings.quiet_hours {
+        let vo = match self.settings.quiet_sound_hours {
             Some(q) if q.contains(minute) => self.settings.quiet_volume,
             _ => 100,
         };
         let pm = u8::from(self.settings.pace_marker);
         let nm = self.next_meeting.clone().filter(|_| self.settings.meeting_title);
+        let rt = self.settings.reset_time.code();
+        let ss = self.settings.screensaver.minutes();
+        let pk = u8::from(self.settings.tap_face);
+        let ds = self.settings.display_sleep.code();
+        let quiet = self.quiet_hours();
         let k = self.settings.buttons.map(ButtonAction::code);
         let th = self.colors();
         let clock = clock_fields(self.settings.clock, utc(now), host.utc_offset_secs, host.prefers_12h);
-        let tf = clock.as_ref().map_or(0, |cf| cf.hour_format);
+        // With the title clock off, the reset lines still need the time to
+        // say when a reset falls: `lt`, in this computer's hour format.
+        let reset_times = self.settings.reset_time != ResetTime::Countdown;
+        let reset_fields = (clock.is_none() && reset_times)
+            .then(|| clock_fields(ClockMode::Auto, utc(now), host.utc_offset_secs, host.prefers_12h))
+            .flatten();
+        let tf = clock.as_ref().or(reset_fields.as_ref()).map_or(0, |cf| cf.hour_format);
         let prefs_changed = self.sent_lv != Some(self.settings.liveliness)
             || self.sent_aa != Some(aa)
             || self.sent_pm != Some(pm)
             || self.sent_lg != Some(self.settings.lang)
             || self.sent_vo != Some(vo)
             || self.sent_nm.as_ref() != Some(&nm)
+            || self.sent_rt != Some(rt)
+            || self.sent_ss != Some(ss)
+            || self.sent_pk != Some(pk)
+            || self.sent_ds != Some(ds)
+            || self.sent_quiet != quiet
             || self.sent_k != Some(k)
             || self.sent_th != Some(th)
-            || self.sent_tf != Some(tf);
+            || self.sent_tf != Some(tf)
+            || self.sent_clock_on != Some(clock.is_some());
 
         let (mut payload, kind) = if self.logged_out
             || (self.active.is_none() && (self.codex_gone || self.shown_changed))
@@ -777,12 +993,16 @@ impl Engine {
                 WriteKind::Poll
             } else if self.attention.pending() {
                 WriteKind::Attention
-            } else if (new_event || a_changed || n_changed || prefs_changed) && !self.stale(now) || self.shown_changed {
+            } else if (new_event || a_changed || n_changed || prefs_changed || self.mode_changed) && !self.stale(now)
+                || self.shown_changed
+            {
                 // Any ok payload refreshes the device's DATA_FRESH_MS, so
                 // while the numbers are stale only alerts and polls go out
                 // and the device can show its stale state. A switch goes out
                 // even then, once, so the device shows the account the app
-                // does; it goes stale on its own when nothing follows.
+                // does; it goes stale on its own when nothing follows. A
+                // change of `al` alone doesn't: the same account's numbers
+                // are on the device already.
                 WriteKind::Event
             } else if !self.stale(now) && heartbeat_due(self.last_write, self.settings.heartbeat_interval, now) {
                 WriteKind::Heartbeat
@@ -790,12 +1010,25 @@ impl Engine {
                 return None;
             };
             let mut p = Payload::from_reading(&reading, utc(now));
+            // Which account, with two or more: the device names it when it
+            // changes (and now and then), "Auto:" for the most recent one,
+            // and starts its rate math over on another account's numbers.
+            if self.settings.accounts().nth(1).is_some() {
+                p.an = self.active.as_ref().map(|a| crate::payload::account_name(a, self.home.as_deref()));
+                p.al = p.an.as_ref().and(self.shows_auto_named().then_some(1));
+            }
             if self.settings.reset_chime {
                 p.c = Some(1);
             }
             if let Some(cf) = clock {
                 p.t = Some(cf.local_epoch);
                 p.tf = Some(cf.hour_format);
+            } else if let Some(cf) = reset_fields {
+                p.lt = Some(cf.local_epoch);
+                p.tf = Some(cf.hour_format);
+            }
+            if !reset_times {
+                (p.so, p.wo) = (None, None);
             }
             if kind != WriteKind::Poll {
                 p.rp = Some(1);
@@ -807,6 +1040,14 @@ impl Engine {
             // Always sent, "" for none, so the device drops a meeting that's over.
             p.nm = Some(nm.unwrap_or_default());
             p.pm = Some(pm);
+            p.rt = Some(rt);
+            p.ss = Some(ss);
+            p.pk = Some(pk);
+            p.ds = Some(ds);
+            if let Some(quiet) = quiet {
+                let (begins_in, ends_in) = quiet_countdown(quiet, utc(now), host.utc_offset_secs);
+                (p.qs, p.qe) = (Some(begins_in), Some(ends_in));
+            }
             [p.k1, p.k2, p.k3] = k.map(Some);
             p.th = Some(th);
             // The Fable overlay's colour goes with Claude's numbers only; the
@@ -882,6 +1123,21 @@ impl Engine {
         if let Some(pm) = w.payload.pm {
             self.sent_pm = Some(pm);
         }
+        if let Some(rt) = w.payload.rt {
+            self.sent_rt = Some(rt);
+        }
+        if let Some(ss) = w.payload.ss {
+            self.sent_ss = Some(ss);
+        }
+        if let Some(pk) = w.payload.pk {
+            self.sent_pk = Some(pk);
+        }
+        if let Some(ds) = w.payload.ds {
+            self.sent_ds = Some(ds);
+            // `qs`/`qe` count down to the quiet hours without naming them, so
+            // which ones went out is read from the settings they came from.
+            self.sent_quiet = w.payload.qs.and(self.quiet_hours());
+        }
         if let (Some(k1), Some(k2), Some(k3)) = (w.payload.k1, w.payload.k2, w.payload.k3) {
             self.sent_k = Some([k1, k2, k3]);
         }
@@ -891,10 +1147,13 @@ impl Engine {
         // Every data payload carries the clock (no `tf` means it's off).
         if w.kind != WriteKind::NoData {
             self.sent_tf = Some(w.payload.tf.unwrap_or(0));
+            self.sent_clock_on = Some(w.payload.t.is_some());
         }
         // The switch reached the device: the shown account's numbers, or
-        // "no data", after which it shows no account's.
+        // "no data", after which it shows no account's. Every data write
+        // carries `al`.
         self.shown_changed = false;
+        self.mode_changed = false;
         if w.kind == WriteKind::Poll {
             self.polled_account = self.active.clone();
         }
@@ -932,6 +1191,11 @@ impl Engine {
             sessions: self.activity.sessions_active(now),
             hooks: self.activity.hooks_seen,
             mood: st.and_then(|a| a.last.as_ref()).map(|_| self.rate.mood(self.activity.level(now))),
+            claude_work_at: if self.activity.working(now) {
+                Some(now)
+            } else {
+                self.activity.last_prompt_ts.max(self.activity.last_tool_ts).max(self.claude_rise_at)
+            },
             next_poll_at: self
                 .next_due(now)
                 .map(|(t, _)| t)
@@ -1012,7 +1276,7 @@ mod tests {
         assert_eq!(w.kind, WriteKind::Poll);
         assert_eq!(
             w.payload.to_json(),
-            r#"{"s":15,"sr":60,"w":10,"wr":1440,"st":"allowed","acct":"pro","ok":true,"lv":3,"aa":120,"lg":"en","vo":100,"nm":"","pm":0,"k1":1,"k2":2,"k3":6,"th":"0000001f1f1efaf9f5b0aea5d97757788c5dd97757c0392b2a2a28d97757141413","fc":"9775c7"}"#
+            r#"{"s":15,"sr":60,"w":10,"wr":1440,"st":"allowed","acct":"pro","tf":24,"lt":1760000000,"ok":true,"lv":3,"aa":120,"lg":"en","vo":100,"nm":"","pm":0,"rt":2,"ss":10,"pk":1,"ds":3,"k1":1,"k2":2,"k3":6,"th":"0000001f1f1efaf9f5b0aea5d97757788c5dd97757c0392b2a2a28d97757141413","fc":"9775c7"}"#
         );
         assert!(write(&mut e, T0 + 1).is_none());
     }
@@ -1034,7 +1298,7 @@ mod tests {
         let w = write(&mut e, T0).unwrap();
         assert_eq!(
             w.payload.to_json(),
-            r#"{"s":0,"sr":-1,"w":48,"wr":1440,"st":"allowed","acct":"week","ok":true,"lv":3,"aa":120,"lg":"en","vo":100,"nm":"","pm":0,"k1":1,"k2":2,"k3":6,"th":"0000001f1f1efaf9f5b0aea5d97757788c5dd97757c0392b2a2a28d97757141413","fc":"9775c7"}"#
+            r#"{"s":0,"sr":-1,"w":48,"wr":1440,"st":"allowed","acct":"week","tf":24,"lt":1760000000,"ok":true,"lv":3,"aa":120,"lg":"en","vo":100,"nm":"","pm":0,"rt":2,"ss":10,"pk":1,"ds":3,"k1":1,"k2":2,"k3":6,"th":"0000001f1f1efaf9f5b0aea5d97757788c5dd97757c0392b2a2a28d97757141413","fc":"9775c7"}"#
         );
         // An account with the limit still wakes at its session reset.
         e.on_poll_results(T0 + 200, vec![(dir.clone(), Ok(reading(5)))]);
@@ -1053,7 +1317,7 @@ mod tests {
         assert_eq!(hb.kind, WriteKind::Heartbeat);
         assert_eq!(
             hb.payload.to_json(),
-            r#"{"s":15,"sr":55,"w":10,"wr":1435,"st":"allowed","acct":"pro","c":1,"ok":true,"rp":1,"lv":3,"aa":120,"lg":"en","vo":100,"nm":"","pm":0,"k1":1,"k2":2,"k3":6,"th":"0000001f1f1efaf9f5b0aea5d97757788c5dd97757c0392b2a2a28d97757141413","fc":"9775c7"}"#
+            r#"{"s":15,"sr":55,"w":10,"wr":1435,"st":"allowed","acct":"pro","tf":24,"lt":1760000300,"c":1,"ok":true,"rp":1,"lv":3,"aa":120,"lg":"en","vo":100,"nm":"","pm":0,"rt":2,"ss":10,"pk":1,"ds":3,"k1":1,"k2":2,"k3":6,"th":"0000001f1f1efaf9f5b0aea5d97757788c5dd97757c0392b2a2a28d97757141413","fc":"9775c7"}"#
         );
         // Three misses: stale, heartbeats stop so the device's freshness lapses.
         for i in 1..=3 {
@@ -1353,6 +1617,20 @@ mod tests {
         assert_eq!(e.begin_poll(T0 + 1).unwrap().accounts, vec![PathBuf::from("/h/.w")], "only the new account");
     }
 
+    // Keep awake reads what the engine has and asks for nothing: picking
+    // or ending a choice makes no poll due and moves none.
+    #[test]
+    fn a_keep_awake_change_polls_nothing() {
+        let mut e = Engine::new(settings(""));
+        e.on_poll_results(T0, vec![(PathBuf::from("/h/.claude"), Ok(reading(15)))]);
+        let due = e.status(T0 + 1).next_poll_at;
+        assert!(due.is_some_and(|at| at > T0 + 1), "{due:?}");
+        for text in ["keep_awake = claude\n", "keep_awake = 3h\nkeep_awake_until = 1760010800\n", ""] {
+            e.update_settings(settings(text));
+            assert_eq!(e.status(T0 + 1).next_poll_at, due, "{text}");
+        }
+    }
+
     fn poll(e: &mut Engine, now: i64, answer: impl Fn(&Path) -> Result<UsageReading, UsageError>) -> Vec<PathBuf> {
         let Some(plan) = e.begin_poll(now) else { return Vec::new() };
         let results = plan.accounts.iter().map(|d| (d.clone(), answer(d))).collect();
@@ -1417,19 +1695,26 @@ mod tests {
         assert_eq!(write(&mut e, T0 + 2000).unwrap().kind, WriteKind::Poll);
     }
 
-    // Without a claude binary there's no probe: the usage endpoint answers
-    // every 12 minutes, window or not.
+    // Without a claude binary, or for a listed folder that doesn't exist
+    // (the probe would create it), there's no probe: the usage endpoint
+    // answers every 12 minutes, window or not.
     #[test]
-    fn without_claude_the_endpoint_answers_on_its_cadence() {
-        let mut e = Engine::new(settings(""));
-        e.set_hooks_installed(true);
-        e.set_claude_found(false);
+    fn without_a_probe_the_endpoint_answers_on_its_cadence() {
         let a = PathBuf::from("/h/.claude");
-        e.on_poll_results(T0, vec![(a.clone(), Ok(reading(15)))]);
-        let mine = HookEvent { account: Some(a.clone()), ..ev(T0 + 200, "UserPromptSubmit") };
-        e.on_hook_event(&mine, T0 + 200);
-        assert!(e.begin_poll(T0 + 200).is_none(), "a prompt doesn't speed it up");
-        assert_eq!(plans(&mut e, T0 + 720), vec![ProbePlan::Usage]);
+        for missing_folder in [false, true] {
+            let mut e = Engine::new(settings(""));
+            e.set_hooks_installed(true);
+            if missing_folder {
+                e.set_missing_folders(vec![a.clone()]);
+            } else {
+                e.set_claude_found(false);
+            }
+            e.on_poll_results(T0, vec![(a.clone(), Ok(reading(15)))]);
+            let mine = HookEvent { account: Some(a.clone()), ..ev(T0 + 200, "UserPromptSubmit") };
+            e.on_hook_event(&mine, T0 + 200);
+            assert!(e.begin_poll(T0 + 200).is_none(), "a prompt doesn't speed it up ({missing_folder})");
+            assert_eq!(plans(&mut e, T0 + 720), vec![ProbePlan::Usage], "{missing_folder}");
+        }
     }
 
     // A block survives a restart: nothing calls the endpoint or /usage for
@@ -1679,6 +1964,103 @@ mod tests {
     }
 
     #[test]
+    fn reset_time_goes_out_with_the_data_and_when_it_changes() {
+        let mut e = Engine::new(settings(""));
+        e.on_poll_results(T0, vec![(PathBuf::from("/h/.claude"), Ok(reading(15)))]);
+        assert_eq!(write(&mut e, T0).unwrap().payload.rt, Some(2), "both reset formats by default");
+        assert!(write(&mut e, T0 + 1).is_none(), "nothing new");
+        e.update_settings(settings("reset_time = countdown\n"));
+        let w = write(&mut e, T0 + 2).expect("a new setting is sent right away");
+        assert_eq!((w.kind, w.payload.rt, w.payload.rp), (WriteKind::Event, Some(0), Some(1)));
+        assert!(write(&mut e, T0 + 3).is_none());
+        e.on_connected();
+        assert_eq!(write(&mut e, T0 + 4).unwrap().payload.rt, Some(0), "resent on a reconnect");
+    }
+
+    #[test]
+    fn reset_time_without_the_title_clock_sends_lt() {
+        let mut e = Engine::new(settings("reset_time = time\n"));
+        e.on_poll_results(T0, vec![(PathBuf::from("/h/.claude"), Ok(reading(15)))]);
+        let p = write(&mut e, T0).unwrap().payload;
+        assert_eq!((p.t, p.lt, p.tf), (None, Some(T0), Some(24)), "the time for the reset lines alone");
+        assert!(write(&mut e, T0 + 1).is_none(), "the time moving on is nothing new");
+        // The title clock carries the time itself.
+        e.update_settings(settings("reset_time = time\nclock = 12\n"));
+        let p = write(&mut e, T0 + 2).unwrap().payload;
+        assert_eq!((p.t, p.lt, p.tf), (Some(T0 + 2), None, Some(12)));
+        // The countdown needs no time.
+        e.update_settings(settings("reset_time = countdown\n"));
+        let p = write(&mut e, T0 + 3).unwrap().payload;
+        assert_eq!((p.t, p.lt, p.tf, p.so, p.wo), (None, None, None, None, None));
+        assert!(write(&mut e, T0 + 4).is_none());
+    }
+
+    #[test]
+    fn the_title_clock_going_on_or_off_goes_out_at_once_in_the_same_format() {
+        // `lt` already carries `tf:24`, so only `t` itself tells the two apart.
+        let mut e = Engine::new(settings("reset_time = both\n"));
+        e.on_poll_results(T0, vec![(PathBuf::from("/h/.claude"), Ok(reading(15)))]);
+        let p = write(&mut e, T0).unwrap().payload;
+        assert_eq!((p.t, p.lt, p.tf), (None, Some(T0), Some(24)));
+        e.update_settings(settings("reset_time = both\nclock = 24\n"));
+        let p = write(&mut e, T0 + 2).expect("the title clock goes on at once").payload;
+        assert_eq!((p.t, p.lt, p.tf), (Some(T0 + 2), None, Some(24)));
+        e.update_settings(settings("reset_time = both\n"));
+        let p = write(&mut e, T0 + 4).expect("and off at once").payload;
+        assert_eq!((p.t, p.lt, p.tf), (None, Some(T0 + 4), Some(24)));
+        assert!(write(&mut e, T0 + 5).is_none());
+    }
+    #[test]
+    fn screensaver_and_tap_face_go_out_with_the_data_and_when_they_change() {
+        let mut e = Engine::new(settings(""));
+        e.on_poll_results(T0, vec![(PathBuf::from("/h/.claude"), Ok(reading(15)))]);
+        let p = write(&mut e, T0).unwrap().payload;
+        assert_eq!((p.ss, p.pk), (Some(10), Some(1)), "10 minutes and on by default");
+        e.update_settings(settings("screensaver = 2m\n"));
+        let w = write(&mut e, T0 + 2).expect("a new setting is sent right away");
+        assert_eq!((w.kind, w.payload.ss), (WriteKind::Event, Some(2)));
+        assert!(write(&mut e, T0 + 3).is_none());
+        e.update_settings(settings("screensaver = 2m\ntap_face = off\n"));
+        let w = write(&mut e, T0 + 4).expect("a new setting is sent right away");
+        assert_eq!((w.kind, w.payload.pk), (WriteKind::Event, Some(0)));
+        e.on_connected();
+        let p = write(&mut e, T0 + 5).unwrap().payload;
+        assert_eq!((p.ss, p.pk), (Some(2), Some(0)), "resent on a reconnect");
+    }
+
+    #[test]
+    fn display_sleep_goes_out_with_the_data_and_when_it_changes() {
+        // T0 is 08:53:20 UTC, and the test host keeps UTC.
+        let mut e = Engine::new(settings(""));
+        e.on_poll_results(T0, vec![(PathBuf::from("/h/.claude"), Ok(reading(15)))]);
+        let p = write(&mut e, T0).unwrap().payload;
+        assert_eq!((p.ds, p.qs, p.qe), (Some(3), None, None), "rest by default, with no schedule");
+        e.update_settings(settings("display_sleep = computer\n"));
+        let w = write(&mut e, T0 + 2).expect("a new setting is sent right away");
+        assert_eq!((w.kind, w.payload.ds, w.payload.qs, w.payload.qe), (WriteKind::Event, Some(2), None, None));
+        e.update_settings(settings("display_sleep = quiet\n"));
+        let p = write(&mut e, T0 + 4).expect("a new setting is sent right away").payload;
+        assert_eq!((p.ds, p.qs, p.qe), (Some(1), Some(847), Some(1327)), "23:00 and 07:00 from 08:53");
+        assert!(write(&mut e, T0 + 5).is_none(), "the countdown moving on is no news");
+        e.update_settings(settings("display_sleep = quiet\nquiet_to = 08:00\n"));
+        let w = write(&mut e, T0 + 6).expect("new quiet hours are sent right away");
+        assert_eq!((w.kind, w.payload.qs, w.payload.qe), (WriteKind::Event, Some(847), Some(1387)));
+        assert!(write(&mut e, T0 + 7).is_none());
+        e.on_connected();
+        let p = write(&mut e, T0 + 8).unwrap().payload;
+        assert_eq!((p.ds, p.qs, p.qe), (Some(1), Some(847), Some(1387)), "resent on a reconnect");
+    }
+
+    #[test]
+    fn quiet_hours_are_recounted_on_every_heartbeat() {
+        let mut e = Engine::new(settings("display_sleep = quiet\n"));
+        e.on_poll_results(T0, vec![(PathBuf::from("/h/.claude"), Ok(reading(15)))]);
+        assert_eq!(write(&mut e, T0).unwrap().payload.qs, Some(847));
+        let hb = write(&mut e, T0 + 60).unwrap();
+        assert_eq!((hb.kind, hb.payload.qs, hb.payload.qe), (WriteKind::Heartbeat, Some(846), Some(1326)));
+    }
+
+    #[test]
     fn colors_go_out_with_the_data_and_when_they_change() {
         use crate::config::ColorToken;
         let mut e = Engine::new(settings(""));
@@ -1747,7 +2129,8 @@ mod tests {
     fn clock_goes_out_when_it_changes() {
         let mut e = Engine::new(settings(""));
         e.on_poll_results(T0, vec![(PathBuf::from("/h/.claude"), Ok(reading(15)))]);
-        assert_eq!(write(&mut e, T0).unwrap().payload.tf, None, "off by default");
+        let p = write(&mut e, T0).unwrap().payload;
+        assert_eq!((p.t, p.lt, p.tf), (None, Some(T0), Some(24)), "only the reset lines use the clock");
         assert!(write(&mut e, T0 + 1).is_none(), "nothing new");
         e.update_settings(settings("clock = 24\n"));
         let w = write(&mut e, T0 + 2).expect("a new clock mode is sent right away");
@@ -1758,7 +2141,7 @@ mod tests {
         assert_eq!(write(&mut e, T0 + 4).expect("12h ↔ 24h too").payload.tf, Some(12));
         e.update_settings(settings("clock = off\n"));
         let w = write(&mut e, T0 + 5).expect("turning it off too");
-        assert_eq!((w.payload.t, w.payload.tf), (None, None));
+        assert_eq!((w.payload.t, w.payload.lt, w.payload.tf), (None, Some(T0 + 5), Some(24)));
         assert!(write(&mut e, T0 + 6).is_none());
         e.update_settings(settings("clock = 12\n"));
         assert!(write(&mut e, T0 + 7).is_some());
@@ -1830,6 +2213,102 @@ mod tests {
             assert!(write(&mut e, T0 + 600).is_none(), "no further heartbeat or clear");
             assert!(e.begin_codex_poll(T0 + 601).is_none());
         }
+    }
+
+    // What `keep_awake = claude` goes by: hook events, a running turn, and
+    // a Claude account's usage rising on a real poll. A replay, a failed
+    // poll, a reset and Codex usage are no sign of Claude working.
+    #[test]
+    fn signs_of_claude_working() {
+        let mut e = Engine::new(settings("codex_dirs = ~/.codex\n"));
+        let (claude, cx) = (PathBuf::from("/h/.claude"), PathBuf::from("/h/.codex"));
+        let work = |e: &Engine, now| e.status(now).claude_work_at;
+        assert_eq!(work(&e, T0), None, "nothing seen yet");
+
+        // Without hooks: usage is the only sign. A first reading has nothing
+        // to compare with.
+        e.on_poll_results(T0, vec![(claude.clone(), Ok(reading(10)))]);
+        assert_eq!(work(&e, T0), None);
+        e.on_poll_results(T0 + 300, vec![(claude.clone(), Ok(reading(10)))]);
+        assert_eq!(work(&e, T0 + 300), None, "the same number is no work");
+        e.on_poll_results(T0 + 600, vec![(claude.clone(), Ok(reading(12)))]);
+        assert_eq!(work(&e, T0 + 600), Some(T0 + 600), "a rise on a real poll");
+        // A failed poll, and the heartbeat replays between polls.
+        e.on_poll_results(T0 + 900, vec![(claude.clone(), Err(UsageError::Timeout))]);
+        assert_eq!(write(&mut e, T0 + 960).unwrap().payload.rp, Some(1));
+        assert_eq!(work(&e, T0 + 960), Some(T0 + 600), "neither moves it");
+        // A reset is a drop; usage after it is a rise again.
+        e.on_poll_results(T0 + 1200, vec![(claude.clone(), Ok(reading(0)))]);
+        assert_eq!(work(&e, T0 + 1200), Some(T0 + 600));
+        e.on_poll_results(T0 + 1500, vec![(claude.clone(), Ok(reading(1)))]);
+        assert_eq!(work(&e, T0 + 1500), Some(T0 + 1500));
+        // Codex usage isn't Claude's.
+        e.on_codex_results(T0 + 1600, vec![(cx.clone(), codex_ok(30))]);
+        e.on_codex_results(T0 + 2200, vec![(cx, codex_ok(40))]);
+        assert_eq!(work(&e, T0 + 2200), Some(T0 + 1500));
+
+        // With hooks: a prompt, then tools, then a Stop. A running turn is
+        // work as of now, so the value moves for as long as it runs.
+        e.on_hook_event(&ev(T0 + 3000, "UserPromptSubmit"), T0 + 3000);
+        assert_eq!(work(&e, T0 + 3001), Some(T0 + 3001), "a turn is running");
+        e.on_hook_event(&ev(T0 + 3100, "PostToolUse"), T0 + 3100);
+        assert_eq!(work(&e, T0 + 3400), Some(T0 + 3400), "a long tool call is still a running turn");
+        let quiet = T0 + 3100 + crate::events::BACK_AFTER_SECS;
+        assert_eq!(work(&e, quiet), Some(T0 + 3100), "until the engine's own rule says it isn't");
+        e.on_hook_event(&ev(T0 + 3500, "Stop"), T0 + 3500);
+        assert_eq!(work(&e, T0 + 3600), Some(T0 + 3100), "stopped: the last prompt or tool event stands");
+    }
+
+    // The probe's own messages are usage too: a point of a rise for each
+    // probe sent since the last reading may be theirs, so an idle account's
+    // meter ticking over on probes alone isn't taken for work, however long
+    // it goes on. A meter that now measures something else is no rise
+    // either.
+    #[test]
+    fn a_rise_the_probes_explain_is_no_sign_of_work() {
+        use crate::usage::SessionLimit;
+        let a = PathBuf::from("/h/.claude");
+        let probed = |result: Result<UsageReading, UsageError>| {
+            let run = if result.is_ok() { probe::ProbeRun::Answered } else { probe::ProbeRun::Missed };
+            probe::Polled { result, idle: false, probe: run, idle_miss: None }
+        };
+        let work = |e: &Engine, now| e.status(now).claude_work_at;
+        let mut e = Engine::new(settings(""));
+        e.on_poll_results(T0, vec![(a.clone(), Ok(reading(10)))]);
+        // Idle for the whole 5-hour window, probed every 5 minutes, and
+        // every probe ticks the meter over: 60 points, and no work.
+        for i in 1..=60 {
+            let now = T0 + 300 * i64::from(i);
+            e.on_poll_results(now, vec![(a.clone(), probed(Ok(reading(10 + i))))]);
+            assert_eq!(work(&e, now), None, "after {i} probes");
+        }
+        // Two points between two probes is more than one probe's.
+        e.on_poll_results(T0 + 20_000, vec![(a.clone(), probed(Ok(reading(72))))]);
+        assert_eq!(work(&e, T0 + 20_000), Some(T0 + 20_000));
+        // A probe that missed sent its message too: with the next one that
+        // is two points allowed, and a third is work.
+        e.on_poll_results(T0 + 20_300, vec![(a.clone(), probed(Err(UsageError::Timeout)))]);
+        e.on_poll_results(T0 + 20_600, vec![(a.clone(), probed(Ok(reading(74))))]);
+        assert_eq!(work(&e, T0 + 20_600), Some(T0 + 20_000));
+        e.on_poll_results(T0 + 20_900, vec![(a.clone(), probed(Err(UsageError::Timeout)))]);
+        e.on_poll_results(T0 + 21_200, vec![(a.clone(), probed(Ok(reading(77))))]);
+        assert_eq!(work(&e, T0 + 21_200), Some(T0 + 21_200));
+        // With no probe in between (the idle source answered), one point
+        // is work.
+        e.on_poll_results(T0 + 21_500, vec![(a.clone(), Ok(reading(78)))]);
+        assert_eq!(work(&e, T0 + 21_500), Some(T0 + 21_500));
+
+        // A meter that now measures the week (the account turned out to
+        // have no 5-hour limit): the session's 0 → the week's 48 is no rise,
+        // 48 → 49 is.
+        let week = |pct| UsageReading { week: Some(Window { pct, resets_at: None }), ..Default::default() };
+        let ultra = |pct| UsageReading { session_limit: SessionLimit::Absent, ..week(pct) };
+        let mut e = Engine::new(settings(""));
+        e.on_poll_results(T0, vec![(a.clone(), Ok(week(48)))]);
+        e.on_poll_results(T0 + 300, vec![(a.clone(), Ok(ultra(48)))]);
+        assert_eq!(work(&e, T0 + 300), None);
+        e.on_poll_results(T0 + 600, vec![(a.clone(), Ok(ultra(49)))]);
+        assert_eq!(work(&e, T0 + 600), Some(T0 + 600));
     }
 
     // A Codex account polls on its own track (never in the Claude plan),
@@ -1909,6 +2388,11 @@ mod tests {
             (WriteKind::Event, Some(1), None, Some(10)),
             "Claude's last numbers, as a replay"
         );
+        assert_eq!(
+            (w.payload.an.as_deref(), w.payload.al),
+            (Some("/h/.claude"), None),
+            "named (chosen, so no \"Auto:\"), so the board shows and tells it apart"
+        );
         assert!(write(&mut e, T0 + 602).is_none(), "once");
 
         // Codex keeps rising: Claude stays, and only Claude's own poll is
@@ -1924,6 +2408,7 @@ mod tests {
         assert_eq!(e.status(T0 + 1301).active_account, Some(cx.clone()), "Codex rose last");
         let w = write(&mut e, T0 + 1301).unwrap();
         assert_eq!((w.kind, w.payload.rp, w.payload.pv.as_deref()), (WriteKind::Event, Some(1), Some("codex")));
+        assert_eq!((w.payload.an.as_deref(), w.payload.al), (Some("/h/.codex"), Some(1)), "the most recent one");
     }
 
     // A chosen account that can't be read (not yet, signed out, failing,
@@ -2090,6 +2575,120 @@ mod tests {
         assert_eq!(write(&mut e, T0 + 200).unwrap().kind, WriteKind::Poll);
         e.on_connected();
         assert_eq!(write(&mut e, T0 + 201).unwrap().kind, WriteKind::Poll);
+    }
+
+    // With one account nothing is named, so a chosen account going stale
+    // sends nothing: the device shows stale as ever.
+    #[test]
+    fn one_account_going_stale_sends_nothing() {
+        let claude = PathBuf::from("/h/.claude");
+        let mut e = Engine::new(settings("device_account = ~/.claude\n"));
+        e.on_poll_results(T0, vec![(claude.clone(), Ok(reading(10)))]);
+        let w = write(&mut e, T0).unwrap();
+        assert_eq!((w.payload.an, w.payload.al), (None, None), "one account: no name");
+        for i in 1..=3 {
+            e.on_poll_results(T0 + i, vec![(claude.clone(), Err(UsageError::Timeout))]);
+        }
+        assert!(e.stale(T0 + 10));
+        assert!(write(&mut e, T0 + 10).is_none());
+        assert_eq!(e.next_device_account(T0), None, "the button does nothing");
+    }
+
+    // Choosing the account the selector already shows changes only `al`:
+    // that goes out at once as a replay, so the device names it, and so
+    // does going back. Not while the numbers are stale: any ok write would
+    // keep the device from showing them stale.
+    #[test]
+    fn a_change_of_mode_alone_goes_out_at_once() {
+        let (claude, cx) = (PathBuf::from("/h/.claude"), PathBuf::from("/h/.codex"));
+        let auto = "codex_dirs = ~/.codex\n";
+        let mut e = Engine::new(settings(auto));
+        e.on_poll_results(T0, vec![(claude.clone(), Ok(reading(10)))]);
+        e.on_codex_results(T0, vec![(cx, codex_ok(30))]);
+        let w = write(&mut e, T0).unwrap();
+        assert_eq!((w.payload.an.as_deref(), w.payload.al), (Some("/h/.claude"), Some(1)));
+        e.update_settings(settings("codex_dirs = ~/.codex\ndevice_account = ~/.claude\n"));
+        let w = write(&mut e, T0 + 1).expect("a write at once");
+        assert_eq!(
+            (w.kind, w.payload.rp, w.payload.an.as_deref(), w.payload.al),
+            (WriteKind::Event, Some(1), Some("/h/.claude"), None)
+        );
+        assert!(write(&mut e, T0 + 2).is_none(), "once");
+        e.update_settings(settings(auto));
+        let w = write(&mut e, T0 + 3).expect("and back");
+        assert_eq!((w.payload.an.as_deref(), w.payload.al), (Some("/h/.claude"), Some(1)));
+        // A chosen account that stops reading hands over to the selector's
+        // pick: the same account, now "Auto:", and stale by then, so the
+        // device is left to show it stale. It reads again as the chosen one.
+        e.update_settings(settings("codex_dirs = ~/.codex\ndevice_account = ~/.claude\n"));
+        write(&mut e, T0 + 4).unwrap();
+        for i in 1..=3 {
+            e.on_poll_results(T0 + 4 + i, vec![(claude.clone(), Err(UsageError::Timeout))]);
+        }
+        assert!(e.stale(T0 + 10));
+        assert!(write(&mut e, T0 + 10).is_none(), "nothing while stale");
+        e.on_poll_results(T0 + 200, vec![(claude.clone(), Ok(reading(12)))]);
+        let w = write(&mut e, T0 + 200).unwrap();
+        assert_eq!((w.kind, w.payload.al), (WriteKind::Poll, None));
+        assert!(write(&mut e, T0 + 201).is_none(), "and nothing more");
+    }
+
+    // The same while the numbers are stale by age (a miss, then 20 minutes
+    // with no answer: the account still reads), from a choice in the app:
+    // nothing goes out until the next poll, which carries the new `al`.
+    #[test]
+    fn a_change_of_mode_alone_waits_while_stale() {
+        let (claude, cx) = (PathBuf::from("/h/.claude"), PathBuf::from("/h/.codex"));
+        let mut e = Engine::new(settings("codex_dirs = ~/.codex\n"));
+        e.on_poll_results(T0, vec![(claude.clone(), Ok(reading(10)))]);
+        e.on_codex_results(T0, vec![(cx.clone(), codex_ok(30))]);
+        assert_eq!(write(&mut e, T0).unwrap().payload.al, Some(1));
+        assert_eq!(e.next_device_account(T0), Some(Some(claude.clone())), "live: dropping \"Auto:\" counts");
+        e.on_poll_results(T0 + 60, vec![(claude.clone(), Err(UsageError::Timeout))]);
+        let late = T0 + crate::usage::STALE_AFTER_SECS + 1;
+        assert!(e.stale(late));
+        // The board's button, now: `al` alone wouldn't reach the device, so
+        // a press goes on to the other account.
+        assert_eq!(e.next_device_account(late), Some(Some(cx.clone())), "stale: another account");
+        e.update_settings(settings("codex_dirs = ~/.codex\ndevice_account = ~/.claude\n"));
+        assert_eq!(e.status(late).active_account, Some(claude.clone()), "still readable, so chosen");
+        assert!(write(&mut e, late).is_none(), "nothing while stale");
+        e.on_poll_results(late + 10, vec![(claude, Ok(reading(11)))]);
+        let w = write(&mut e, late + 10).unwrap();
+        assert_eq!((w.kind, w.payload.an.as_deref(), w.payload.al), (WriteKind::Poll, Some("/h/.claude"), None));
+    }
+
+    // The board's "Next account" button: the most recent account, then
+    // each account, round again. Choosing the account the most recent one
+    // shows still counts (the board drops "Auto:"); an account that can't be
+    // read is passed over. With nothing else to show it does nothing.
+    #[test]
+    fn next_account_cycles_through_every_choice() {
+        let (claude, cx) = (PathBuf::from("/h/.claude"), PathBuf::from("/h/.codex"));
+        let auto = "codex_dirs = ~/.codex\n";
+        let mut e = Engine::new(settings(auto));
+        e.on_poll_results(T0, vec![(claude.clone(), Ok(reading(10)))]);
+        e.on_codex_results(T0, vec![(cx.clone(), codex_ok(30))]);
+        assert_eq!(e.status(T0).active_account, Some(claude.clone()), "Claude first, Codex hasn't risen");
+        assert_eq!(e.next_device_account(T0), Some(Some(claude.clone())), "Auto: ~/.claude -> ~/.claude");
+        e.update_settings(settings("codex_dirs = ~/.codex\ndevice_account = ~/.claude\n"));
+        assert_eq!(e.next_device_account(T0), Some(Some(cx.clone())));
+        e.update_settings(settings("codex_dirs = ~/.codex\ndevice_account = ~/.codex\n"));
+        assert_eq!(e.next_device_account(T0), Some(None), "round to the most recent account");
+        // Codex signed out: Auto and ~/.claude alternate.
+        e.update_settings(settings("codex_dirs = ~/.codex\ndevice_account = ~/.claude\n"));
+        e.on_codex_results(T0 + 300, vec![(cx, Err::<UsageReading, _>(UsageError::TokenExpired).into())]);
+        assert_eq!(e.next_device_account(T0), Some(None), "~/.codex passed over");
+        // ~/.claude can't be read either: nothing else to show.
+        for i in 1..=3 {
+            e.on_poll_results(T0 + 300 + i, vec![(claude.clone(), Err(UsageError::Timeout))]);
+        }
+        e.update_settings(settings(auto));
+        assert_eq!(e.next_device_account(T0), None);
+        // One account: nothing to choose.
+        let mut e = Engine::new(settings(""));
+        e.on_poll_results(T0, vec![(claude, Ok(reading(10)))]);
+        assert_eq!(e.next_device_account(T0), None);
     }
 
     // Another Claude account's numbers start the mood over, as on the

@@ -32,9 +32,9 @@ full list is in [CHANGELOG-FORK.md](CHANGELOG-FORK.md).
   weekly limit (e.g. Fable) and the wall-clock reset time. The status line
   says why the numbers are stale.
 - **Quiet and resting.** A vertical swipe on the screen sets the volume.
-  Quiet hours make it barely audible at night. The status line says
-  "Resting" when Claude isn't working, and the screen goes dark after 5
-  minutes of that.
+  The screen sleeps after five minutes of rest by default. Choose a daily
+  schedule, sleep on disconnect or keep it on while plugged in. Reduced
+  volume at night has its own schedule.
 - **An MCP server.** `clawdmeter mcp` lets an assistant put its own message
   on the device.
 
@@ -74,7 +74,9 @@ portable archives, and Nix setup.
 ## Quick start
 
 1. Launch Clawdmeter and follow setup. Connect the board with a USB data
-   cable, check the selected board, and install firmware.
+   cable, check the selected board, and install firmware. Later updates can
+   come over Bluetooth on most boards (not the 4 MB ones, nor, for now, the
+   RGB-panel ones).
 2. Pair **Clawdmeter** in your computer's Bluetooth settings. It appears as
    a keyboard because its buttons send key presses.
 3. Open **Hooks** to let Clawd react to Claude Code activity and alert when
@@ -93,11 +95,8 @@ portable archives, and Nix setup.
 
 ---
 
-<a href="https://github.com/notaharness/n10">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/n10-ad-dark.png">
-    <img alt="n10: come vibe code an agent manager with us" src="docs/images/n10-ad-light.png" width="100%">
-  </picture>
+<a href="https://github.com/HermannBjorgvin/swamped">
+  <img alt="Swamped — pull request triage for open source maintainers" src="https://raw.githubusercontent.com/HermannBjorgvin/swamped/main/assets/banner.svg" width="100%">
 </a>
 
 ## Other supported boards
@@ -128,7 +127,9 @@ Stable.
 | :----------------------------------------------------------------------------------------------------: | --------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
 | <img src="desktop/crates/clawdmeter-app/assets/boards/waveshare_lcd_147.svg" height="90" alt=""> | [Waveshare ESP32-S3-Touch-LCD-1.47](https://www.waveshare.com/esp32-s3-touch-lcd-1.47.htm?&aff_id=149786) | 172×320 SPI TFT run as a 320×172 landscape strip. BOOT is the only button (PWR role); no HID buttons. |
 | <img src="desktop/crates/clawdmeter-app/assets/boards/waveshare_lcd_147_c6.svg" height="90" alt=""> | [Waveshare ESP32-C6-Touch-LCD-1.47](https://www.waveshare.com/esp32-c6-touch-lcd-1.47.htm?&aff_id=149786) | 172×320 SPI TFT run as a 320×172 landscape strip on the ESP32-C6 (no PSRAM). BOOT is the only button (PWR role); no HID buttons. |
+| <img src="desktop/crates/clawdmeter-app/assets/boards/waveshare_lcd_147_c6_nontouch.svg" height="90" alt=""> | [Waveshare ESP32-C6-LCD-1.47 (non-touch)](https://www.waveshare.com/esp32-c6-lcd-1.47.htm?aff_id=149786) | Experimental; 320×172 landscape, 4 MB flash, no touch. BOOT controls brightness and pairing. Display colors and BLE connection checked on hardware. |
 | <img src="desktop/crates/clawdmeter-app/assets/boards/waveshare_lcd_183.svg" height="90" alt=""> | [Waveshare ESP32-S3-Touch-LCD-1.83](https://www.waveshare.com/esp32-s3-touch-lcd-1.83.htm?&aff_id=149786) | 240×284 IPS SPI TFT, BOOT + PWR buttons, rounded watch-style case. |
+| <img src="desktop/crates/clawdmeter-app/assets/boards/waveshare_lcd_35_c.svg" height="90" alt=""> | [Waveshare ESP32-S3-Touch-LCD-3.5-C](https://www.waveshare.com/esp32-s3-touch-lcd-3.5.htm?&aff_id=149786) | 320×480 IPS ST7796 SPI TFT, FT6336 touch, AXP2101, IMU and ES8311 audio. |
 | <img src="desktop/crates/clawdmeter-app/assets/boards/esp32_s3_4848s040.svg" height="90" alt=""> | [Guition ESP32-S3-4848S040 (4-inch 480×480)](https://www.aliexpress.com/item/3256806115962222.html) | 480×480 ST7701S RGB panel, GT911 touch, no buttons. Pair from the computer. |
 | <img src="desktop/crates/clawdmeter-app/assets/boards/waveshare_amoled_143.svg" height="90" alt=""> | [Waveshare ESP32-S3-Touch-AMOLED-1.43](https://www.waveshare.com/esp32-s3-touch-amoled-1.43.htm?&aff_id=149786) | 466×466 round AMOLED. BOOT is the only button (push-to-talk); pair by touch hold. |
 | <img src="desktop/crates/clawdmeter-app/assets/boards/waveshare_amoled_132.svg" height="90" alt=""> | [Waveshare ESP32-S3-Touch-AMOLED-1.32](https://www.waveshare.com/esp32-s3-touch-amoled-1.32.htm?&aff_id=149786) | 466×466 round AMOLED. BOOT rotates the UI; no HID buttons. |
@@ -140,6 +141,7 @@ Stable.
 | <img src="desktop/crates/clawdmeter-app/assets/boards/lilygo_t_display_s3.svg" height="90" alt=""> | [LILYGO T-Display S3](https://lilygo.cc/products/t-display-s3) | 170×320 IPS TFT, no touch. BOOT is push-to-talk, the second button (IO14) is the PWR role. |
 | <img src="desktop/crates/clawdmeter-app/assets/boards/waveshare_lcd_2.svg" height="90" alt=""> | [Waveshare ESP32-S3-Touch-LCD-2](https://www.waveshare.com/esp32-s3-touch-lcd-2.htm?&aff_id=149786) | 240×320 IPS, 2 inches, touch-only (no usable buttons). |
 | <img src="desktop/crates/clawdmeter-app/assets/boards/waveshare_epaper_154.svg" height="90" alt=""> | [Waveshare ESP32-S3-ePaper-1.54](https://www.waveshare.com/esp32-s3-epaper-1.54.htm?&aff_id=149786) | 200×200 black-and-white e-paper, no touch. Minimal UI, slow partial refresh. |
+| <img src="desktop/crates/clawdmeter-app/assets/boards/waveshare_epaper_154_c6.svg" height="90" alt=""> | [Waveshare ESP32-C6-ePaper-1.54](https://www.waveshare.com/esp32-c6-epaper-1.54.htm?&aff_id=149786) | 200×200 black-and-white e-paper on an ESP32-C6, no touch. Minimal UI, slow partial refresh. Speaker for the alert chime. No power-off from the firmware: disconnect the battery to switch off. |
 | <img src="desktop/crates/clawdmeter-app/assets/boards/xingzhi_cube_183.svg" height="90" alt=""> | [Xingzhi Cube 1.83 inch TFT WiFi (2-mic)](https://www.aliexpress.com/item/1005010442374066.html) | 284×240 landscape TFT, no touch, 3 buttons. Vendor init table on the ST7789 driver. |
 | <img src="desktop/crates/clawdmeter-app/assets/boards/freenove_s3_display_nontouch.svg" height="90" alt=""> | [Freenove ESP32-S3 Display 2.8 inch (non-touch, FNK0104A)](https://store.freenove.com/products/fnk0104) | 240×320 IPS, no touch. Minimal UI: meters and a still Clawd; BOOT: brightness, hold to pair. |
 | <img src="desktop/crates/clawdmeter-app/assets/boards/sensecap_indicator_d1l.svg" height="90" alt=""> | [Seeed Studio SenseCAP Indicator D1L](https://www.seeedstudio.com/SenseCAP-Indicator-D1L-p-5646.html) | 480×480 RGB touch screen. Side button: brightness / hold to pair; no HID buttons or sound. |
@@ -148,6 +150,7 @@ Stable.
 | <img src="desktop/crates/clawdmeter-app/assets/boards/waveshare_lcd_28c.svg" height="90" alt=""> | [Waveshare ESP32-S3-Touch-LCD-2.8C](https://www.waveshare.com/esp32-s3-touch-lcd-2.8c.htm?sku=29086&aff_id=149786) | 480×480 round ST7701S RGB panel, GT911 touch, battery gauge, alert beeps. BOOT is the only button; pair by touch hold. Buy the touch version - the plain 2.8C will not work. |
 | <img src="desktop/crates/clawdmeter-app/assets/boards/waveshare_lcd_4.svg" height="90" alt=""> | [Waveshare ESP32-S3-Touch-LCD-4](https://www.waveshare.com/esp32-s3-touch-lcd-4.htm?&aff_id=149786) | 480×480 IPS, 4 inches, one button. V4.0 boards (CH32V003 IO expander) add alert beeps; battery level and brightness steps need a build with `BOARD_HAS_BATTERY 1` and a cell fitted. With a cell, plugging or unplugging USB resets the board. |
 | <img src="desktop/crates/clawdmeter-app/assets/boards/waveshare_amoled_175c.svg" height="90" alt=""> | [Waveshare ESP32-S3-Touch-AMOLED-1.75C](https://www.waveshare.com/esp32-s3-touch-amoled-1.75c.htm?aff_id=149786) | 466×466 round AMOLED, BOOT and PWR buttons, speaker. |
+| <img src="desktop/crates/clawdmeter-app/assets/boards/waveshare_amoled_175.svg" height="90" alt=""> | [Waveshare ESP32-S3-Touch-AMOLED-1.75](https://www.waveshare.com/esp32-s3-touch-amoled-1.75.htm?aff_id=149786) | 466×466 round AMOLED (1.75, or 1.75-B in a case), BOOT and PWR buttons, auto-rotation. Ships without a speaker; alert sounds need one on its MX1.25 connector. |
 
 ## Docs
 

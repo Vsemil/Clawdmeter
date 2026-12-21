@@ -4,7 +4,7 @@
 #include <string.h>
 #include <initializer_list>
 #include "alert_kind.h"
-#include "../../src/lang.cpp"
+#include "ui_text.h"
 
 void setUp(void) {}
 void tearDown(void) {}

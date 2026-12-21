@@ -7,6 +7,7 @@
 //! the file line by line so comments, blank lines, unknown keys and their
 //! order survive a round trip through the GUI.
 
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -277,6 +278,250 @@ impl AttentionAnim {
             AttentionAnim::S10 => 10,
             AttentionAnim::Off => 0,
         }
+    }
+}
+
+/// `screensaver`: how long the device sits quiet before Clawd's face covers
+/// the meters, or never.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScreensaverAfter {
+    /// Never.
+    Off,
+    /// 2 minutes.
+    Min2,
+    /// 5 minutes.
+    Min5,
+    /// 10 minutes (default).
+    #[default]
+    Min10,
+    /// 30 minutes.
+    Min30,
+}
+
+impl ScreensaverAfter {
+    /// Every option, in the order the Device page shows them.
+    pub const ALL: [ScreensaverAfter; 5] = [
+        ScreensaverAfter::Off,
+        ScreensaverAfter::Min2,
+        ScreensaverAfter::Min5,
+        ScreensaverAfter::Min10,
+        ScreensaverAfter::Min30,
+    ];
+
+    /// Parse a config value; anything unknown (`on` included) is the default.
+    pub fn parse(v: &str) -> Self {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "off" => ScreensaverAfter::Off,
+            "2m" => ScreensaverAfter::Min2,
+            "5m" => ScreensaverAfter::Min5,
+            "30m" => ScreensaverAfter::Min30,
+            _ => ScreensaverAfter::Min10,
+        }
+    }
+
+    /// The config-file spelling, also the Device page's label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScreensaverAfter::Off => "off",
+            ScreensaverAfter::Min2 => "2m",
+            ScreensaverAfter::Min5 => "5m",
+            ScreensaverAfter::Min10 => "10m",
+            ScreensaverAfter::Min30 => "30m",
+        }
+    }
+
+    /// The payload's `ss`: minutes, 0 = never.
+    pub fn minutes(self) -> u8 {
+        match self {
+            ScreensaverAfter::Off => 0,
+            ScreensaverAfter::Min2 => 2,
+            ScreensaverAfter::Min5 => 5,
+            ScreensaverAfter::Min10 => 10,
+            ScreensaverAfter::Min30 => 30,
+        }
+    }
+}
+
+/// `display_sleep`: when the device's panel goes dark on its own, beyond
+/// its idle timeout on battery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DisplaySleep {
+    /// After five minutes of rest, also on USB (default).
+    #[default]
+    Idle,
+    /// No extra sleep on USB.
+    Off,
+    /// Through the [`QuietHours`], whatever the computer is doing.
+    QuietHours,
+    /// While the BLE link to the computer is down, as when it is asleep,
+    /// off or out of range. The link is all the device goes by.
+    WithComputer,
+}
+
+impl DisplaySleep {
+    /// Every option, in the order the Device page shows them.
+    pub const ALL: [DisplaySleep; 4] =
+        [DisplaySleep::Idle, DisplaySleep::QuietHours, DisplaySleep::WithComputer, DisplaySleep::Off];
+
+    /// Parse a config value; anything unknown (`on` included) is `Off`.
+    pub fn parse(v: &str) -> Self {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "idle" => DisplaySleep::Idle,
+            "quiet" => DisplaySleep::QuietHours,
+            "computer" => DisplaySleep::WithComputer,
+            _ => DisplaySleep::Off,
+        }
+    }
+
+    /// The config-file spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DisplaySleep::Idle => "idle",
+            DisplaySleep::Off => "off",
+            DisplaySleep::QuietHours => "quiet",
+            DisplaySleep::WithComputer => "computer",
+        }
+    }
+
+    /// The payload's `ds` (`firmware/src/display_sleep.h`).
+    pub fn code(self) -> u8 {
+        match self {
+            DisplaySleep::Idle => 3,
+            DisplaySleep::Off => 0,
+            DisplaySleep::QuietHours => 1,
+            DisplaySleep::WithComputer => 2,
+        }
+    }
+}
+
+/// `reset_time`: how the device's meters say when a window resets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResetTime {
+    /// "Resets in 4h 16m".
+    Countdown,
+    /// "Resets at 4:40pm", "Resets Thu 9:00pm" a day or more out.
+    Time,
+    /// "Resets 4h 16m (4:40pm)" (default).
+    #[default]
+    Both,
+}
+
+impl ResetTime {
+    /// Every option, in the order the Device page shows them.
+    pub const ALL: [ResetTime; 3] = [ResetTime::Countdown, ResetTime::Time, ResetTime::Both];
+
+    /// Parse a config value; anything unknown is `Countdown`.
+    pub fn parse(v: &str) -> Self {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "time" => ResetTime::Time,
+            "both" => ResetTime::Both,
+            _ => ResetTime::Countdown,
+        }
+    }
+
+    /// The config-file spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ResetTime::Countdown => "countdown",
+            ResetTime::Time => "time",
+            ResetTime::Both => "both",
+        }
+    }
+
+    /// The payload's `rt` (`firmware/src/reset_time.h`).
+    pub fn code(self) -> u8 {
+        match self {
+            ResetTime::Countdown => 0,
+            ResetTime::Time => 1,
+            ResetTime::Both => 2,
+        }
+    }
+}
+
+/// A time of day to the minute, 24-hour, spelled `23:00` in the config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeOfDay(u16);
+
+impl TimeOfDay {
+    /// `hour:minute`, or `None` past 23:59.
+    pub const fn new(hour: u16, minute: u16) -> Option<Self> {
+        if hour < 24 && minute < 60 {
+            Some(TimeOfDay(hour * 60 + minute))
+        } else {
+            None
+        }
+    }
+
+    /// Parse `H:MM` or `HH:MM`.
+    pub fn parse(v: &str) -> Option<Self> {
+        let (hour, minute) = v.trim().split_once(':')?;
+        if minute.len() != 2 {
+            return None;
+        }
+        TimeOfDay::new(hour.parse().ok()?, minute.parse().ok()?)
+    }
+
+    /// Minutes after midnight.
+    pub fn minutes(self) -> u16 {
+        self.0
+    }
+
+    /// Its hour, 0..=23.
+    pub fn hour(self) -> u16 {
+        self.0 / 60
+    }
+
+    /// Its minute, 0..=59.
+    pub fn minute(self) -> u16 {
+        self.0 % 60
+    }
+}
+
+impl fmt::Display for TimeOfDay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:02}:{:02}", self.hour(), self.minute())
+    }
+}
+
+/// `quiet_from` and `quiet_to`: when [`DisplaySleep::QuietHours`] keeps the
+/// panel dark, every day. They run past midnight when `to` is the earlier
+/// of the two; the same time for both is never.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuietHours {
+    /// The first dark minute (default 23:00).
+    pub from: TimeOfDay,
+    /// The first lit minute (default 07:00).
+    pub to: TimeOfDay,
+}
+
+impl QuietHours {
+    /// Parse `21:00-09:00` or `21-9`.
+    pub fn parse(v: &str) -> Option<Self> {
+        let (a, b) = v.split_once('-')?;
+        let mins = |t: &str| -> Option<TimeOfDay> {
+            let t = t.trim();
+            let (h, m) = t.split_once(':').unwrap_or((t, "0"));
+            let (h, m): (u16, u16) = (h.trim().parse().ok()?, m.trim().parse().ok()?);
+            TimeOfDay::new(h, m)
+        };
+        let (from, to) = (mins(a)?, mins(b)?);
+        (from != to).then_some(QuietHours { from, to })
+    }
+
+    /// `minute` (after local midnight) falls inside.
+    pub fn contains(self, minute: u32) -> bool {
+        let (from, to) = (u32::from(self.from.minutes()), u32::from(self.to.minutes()));
+        if from <= to {
+            minute >= from && minute < to
+        } else {
+            minute >= from || minute < to
+        }
+    }
+}
+
+impl Default for QuietHours {
+    fn default() -> Self {
+        QuietHours { from: TimeOfDay(23 * 60), to: TimeOfDay(7 * 60) }
     }
 }
 
@@ -573,15 +818,38 @@ pub struct Settings {
     /// Quiet hours (`quiet_hours = 21:00-09:00`, local time; may wrap
     /// midnight): the device's sounds play at [`Settings::quiet_volume`].
     /// `None` = off.
-    pub quiet_hours: Option<QuietHours>,
+    pub quiet_sound_hours: Option<QuietHours>,
     /// Loudness during quiet hours, % of the normal level (`quiet_volume`,
     /// default 10).
     pub quiet_volume: u8,
     /// Pace marker on the device's usage bars (`pm`, default off).
     pub pace_marker: bool,
+    /// How the device's meters say when a window resets (`rt`, default
+    /// the countdown).
+    pub reset_time: ResetTime,
+    /// How long the device sits quiet before Clawd's face covers the meters
+    /// (`ss` minutes, default 10).
+    pub screensaver: ScreensaverAfter,
+    /// A tap on the device's meters brings Clawd's face up (`pk`, default on).
+    pub tap_face: bool,
+    /// When the device's panel goes dark on its own (`ds`, default off).
+    pub display_sleep: DisplaySleep,
+    /// When [`DisplaySleep::QuietHours`] keeps it dark (`qs`/`qe`).
+    pub quiet_hours: QuietHours,
     /// The main meter's percentage beside the macOS menu bar icon
     /// (`menu_bar_usage`, default off).
     pub menu_bar_usage: bool,
+    /// Keep this computer awake with the lid closed, and for how long
+    /// (`keep_awake`: `off`, the default, `1h`, `3h`, `7h`, `claude` or
+    /// `on`): the tray's submenu. [`crate::keep_awake`] has what it holds
+    /// and when it lets go.
+    pub keep_awake: crate::keep_awake::Mode,
+    /// When a timed `keep_awake` ends (`keep_awake_until`, unix seconds),
+    /// saved with the choice so a restart carries on. It means nothing
+    /// under a choice with no timer: one left in the file there (a hand
+    /// edit of `keep_awake` alone) is read as it is, so the next save
+    /// removes it and it can't end a timed choice picked later.
+    pub keep_awake_until: Option<i64>,
     /// What the device's primary, secondary and PWR buttons do, by
     /// [`Button::index`] (`button_primary`, `button_secondary`, `button_pwr`;
     /// sent as `k1`, `k2`, `k3`).
@@ -595,39 +863,6 @@ pub struct Settings {
     /// Today's next meeting in place of the device's title or clock
     /// (`meeting_title`, default on; needs `calendar`). Off sends `nm` empty.
     pub meeting_title: bool,
-}
-
-/// Quiet hours: minutes after local midnight, `start` included, `end` not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QuietHours {
-    /// Start, minutes after midnight.
-    pub start: u32,
-    /// End, minutes after midnight (before `start`: past midnight).
-    pub end: u32,
-}
-
-impl QuietHours {
-    /// Parse `21:00-09:00` or `21-9`.
-    pub fn parse(v: &str) -> Option<Self> {
-        let (a, b) = v.split_once('-')?;
-        let mins = |t: &str| -> Option<u32> {
-            let t = t.trim();
-            let (h, m) = t.split_once(':').unwrap_or((t, "0"));
-            let (h, m): (u32, u32) = (h.trim().parse().ok()?, m.trim().parse().ok()?);
-            (h < 24 && m < 60).then_some(h * 60 + m)
-        };
-        let (start, end) = (mins(a)?, mins(b)?);
-        (start != end).then_some(QuietHours { start, end })
-    }
-
-    /// `minute` (after local midnight) falls inside.
-    pub fn contains(self, minute: u32) -> bool {
-        if self.start < self.end {
-            minute >= self.start && minute < self.end
-        } else {
-            minute >= self.start || minute < self.end
-        }
-    }
 }
 
 /// `alert_on`: the alert kinds that show, as a comma list of `permission`,
@@ -792,6 +1027,7 @@ impl Settings {
         }
         // An explicitly shared folder is otherwise a Claude account.
         codex_dirs.retain(|d| !config_dirs.contains(d));
+        let keep_awake = cfg.get("keep_awake").map(crate::keep_awake::Mode::parse).unwrap_or_default();
         Settings {
             config_dirs,
             codex_dirs,
@@ -800,7 +1036,7 @@ impl Settings {
                 .get("device_account")
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-                .map(|s| paths.expand_tilde(s)),
+                .map(|s| config_folder(s, paths)),
             poll_interval,
             poll_interval_explicit: file_poll.is_some() || env_default.is_some(),
             heartbeat_interval,
@@ -832,7 +1068,7 @@ impl Settings {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
             cal_remind: crate::calendar::parse_thresholds(cfg.get("cal_remind")),
-            quiet_hours: cfg.get("quiet_hours").and_then(QuietHours::parse),
+            quiet_sound_hours: cfg.get("quiet_hours").and_then(QuietHours::parse),
             quiet_volume: cfg
                 .get("quiet_volume")
                 .and_then(|v| v.trim().parse::<u32>().ok())
@@ -843,7 +1079,20 @@ impl Settings {
                 .map_or_else(|| paths.state_dir.join("calnext"), |s| paths.expand_tilde(s)),
             pace_marker: on_off(cfg.get("pace_marker"), false),
             meeting_title: on_off(cfg.get("meeting_title"), true),
+            reset_time: cfg.get("reset_time").map(ResetTime::parse).unwrap_or_default(),
+            screensaver: cfg.get("screensaver").map(ScreensaverAfter::parse).unwrap_or_default(),
+            tap_face: on_off(cfg.get("tap_face"), true),
+            display_sleep: cfg.get("display_sleep").map(DisplaySleep::parse).unwrap_or_default(),
+            quiet_hours: {
+                let default = QuietHours::default();
+                QuietHours {
+                    from: cfg.get("quiet_from").and_then(TimeOfDay::parse).unwrap_or(default.from),
+                    to: cfg.get("quiet_to").and_then(TimeOfDay::parse).unwrap_or(default.to),
+                }
+            },
             menu_bar_usage: on_off(cfg.get("menu_bar_usage"), false),
+            keep_awake,
+            keep_awake_until: cfg.get("keep_awake_until").and_then(|v| v.trim().parse().ok()),
             buttons: Button::ALL.map(|b| {
                 cfg.get(b.config_key()).map_or(b.default_action(), |v| ButtonAction::parse(v, b.default_action()))
             }),
@@ -901,7 +1150,7 @@ impl Settings {
             return;
         }
         if let Some(d) = env_dir.map(str::trim).filter(|d| !d.is_empty()) {
-            self.config_dirs = vec![paths.expand_tilde(d)];
+            self.config_dirs = vec![config_folder(d, paths)];
         }
     }
 
@@ -956,6 +1205,7 @@ impl Settings {
             ("desktop_chime", "", self.desktop_chime, current.desktop_chime),
             ("pace_marker", "", self.pace_marker, current.pace_marker),
             ("meeting_title", "", self.meeting_title, current.meeting_title),
+            ("tap_face", "", self.tap_face, current.tap_face),
             ("menu_bar_usage", "", self.menu_bar_usage, current.menu_bar_usage),
         ] {
             if now != was {
@@ -964,6 +1214,17 @@ impl Settings {
                     cfg.remove(old);
                 }
             }
+        }
+        if current.keep_awake != self.keep_awake {
+            cfg.set("keep_awake", self.keep_awake.as_str());
+        }
+        // The deadline belongs to a timed choice and goes with it: under
+        // any other choice the key is removed, whoever left it there (one
+        // that doesn't parse too).
+        match self.keep_awake_until.filter(|_| self.keep_awake.secs().is_some()) {
+            Some(at) if current.keep_awake_until != Some(at) => cfg.set("keep_awake_until", &at.to_string()),
+            None if cfg.get("keep_awake_until").is_some() => cfg.remove("keep_awake_until"),
+            _ => {}
         }
         if current.clock != self.clock {
             cfg.set("clock", self.clock.as_str());
@@ -1004,6 +1265,21 @@ impl Settings {
         if current.lang != self.lang {
             cfg.set("lang", self.lang.code());
         }
+        if current.screensaver != self.screensaver {
+            cfg.set("screensaver", self.screensaver.as_str());
+        }
+        if current.reset_time != self.reset_time {
+            cfg.set("reset_time", self.reset_time.as_str());
+        }
+        if current.display_sleep != self.display_sleep {
+            cfg.set("display_sleep", self.display_sleep.as_str());
+        }
+        if current.quiet_hours.from != self.quiet_hours.from {
+            cfg.set("quiet_from", &self.quiet_hours.from.to_string());
+        }
+        if current.quiet_hours.to != self.quiet_hours.to {
+            cfg.set("quiet_to", &self.quiet_hours.to.to_string());
+        }
         for b in Button::ALL {
             let a = self.buttons[b.index()];
             if current.buttons[b.index()] != a {
@@ -1032,7 +1308,23 @@ impl Settings {
 
 /// A comma list of folders, `~` expanded, blanks dropped.
 pub fn parse_dir_list(raw: &str, paths: &Paths) -> Vec<PathBuf> {
-    raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| paths.expand_tilde(s)).collect()
+    raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| config_folder(s, paths)).collect()
+}
+
+/// A folder from the config: `~` expanded, and a relative one taken from
+/// home. The app's own working directory means nothing here, and the probe
+/// runs from another, so the folder check and `claude` would look in
+/// different places.
+/// A Windows drive-relative entry (`C:foo`) can't be placed under home and
+/// stays as it is.
+fn config_folder(raw: &str, paths: &Paths) -> PathBuf {
+    let p = paths.expand_tilde(raw);
+    let drive = matches!(p.components().next(), Some(std::path::Component::Prefix(_)));
+    if p.is_relative() && !p.has_root() && !drive {
+        paths.home.join(p)
+    } else {
+        p
+    }
 }
 
 /// `config_dirs`: comma list, `~` expanded, blanks dropped; default `[~/.claude]`.
@@ -1123,6 +1415,9 @@ mod tests {
             vec![PathBuf::from("/home/u/.claude"), PathBuf::from("/home/u/.claude-work")]
         );
         assert_eq!(settings("config_dirs = , ,\n").config_dirs, vec![PathBuf::from("/home/u/.claude")]);
+        let rel = settings("config_dirs = ~/.claude, claude-work\ndevice_account = claude-work\n");
+        assert_eq!(rel.config_dirs[1], PathBuf::from("/home/u/claude-work"), "relative: under home");
+        assert_eq!(rel.device_account.as_deref(), Some(rel.config_dirs[1].as_path()));
     }
 
     #[test]
@@ -1294,13 +1589,13 @@ mod tests {
     }
 
     #[test]
-    fn quiet_hours() {
+    fn quiet_sound_hours() {
         let q = QuietHours::parse("21:00-09:00").unwrap();
         assert!(q.contains(21 * 60) && q.contains(3 * 60) && !q.contains(9 * 60) && !q.contains(12 * 60));
         let d = QuietHours::parse("13-14").unwrap();
         assert!(d.contains(13 * 60 + 30) && !d.contains(14 * 60));
         assert_eq!(QuietHours::parse("25-3"), None);
-        assert_eq!(settings("").quiet_hours, None);
+        assert_eq!(settings("").quiet_sound_hours, None);
         assert_eq!(settings("quiet_volume = 400\n").quiet_volume, 100);
     }
 
@@ -1569,6 +1864,121 @@ mod tests {
     }
 
     #[test]
+    fn screensaver() {
+        assert_eq!(settings("").screensaver, ScreensaverAfter::Min10);
+        assert_eq!(settings("screensaver = off\n").screensaver, ScreensaverAfter::Off);
+        assert_eq!(settings("screensaver = 30M\n").screensaver, ScreensaverAfter::Min30);
+        assert_eq!(settings("screensaver = on\n").screensaver, ScreensaverAfter::Min10);
+        let mins: Vec<u8> = ScreensaverAfter::ALL.iter().map(|a| a.minutes()).collect();
+        assert_eq!(mins, [0, 2, 5, 10, 30]);
+        for a in ScreensaverAfter::ALL {
+            assert_eq!(ScreensaverAfter::parse(a.as_str()), a, "round trip");
+        }
+
+        let mut cfg = ConfigFile::parse("");
+        let mut s = Settings::from_config(&cfg, &paths(), None);
+        s.apply_to(&mut cfg, &paths());
+        assert!(cfg.get("screensaver").is_none(), "the default stays out of the file");
+        s.screensaver = ScreensaverAfter::Min5;
+        s.apply_to(&mut cfg, &paths());
+        assert_eq!(cfg.get("screensaver"), Some("5m"));
+    }
+
+    #[test]
+    fn display_sleep() {
+        assert_eq!(settings("").display_sleep, DisplaySleep::Idle);
+        assert_eq!(settings("display_sleep = Quiet\n").display_sleep, DisplaySleep::QuietHours);
+        assert_eq!(settings("display_sleep = computer\n").display_sleep, DisplaySleep::WithComputer);
+        assert_eq!(settings("display_sleep = on\n").display_sleep, DisplaySleep::Off);
+        let codes: Vec<u8> = DisplaySleep::ALL.iter().map(|d| d.code()).collect();
+        assert_eq!(codes, [3, 1, 2, 0]);
+        for d in DisplaySleep::ALL {
+            assert_eq!(DisplaySleep::parse(d.as_str()), d, "round trip");
+        }
+
+        let mut cfg = ConfigFile::parse("");
+        let mut s = Settings::from_config(&cfg, &paths(), None);
+        s.apply_to(&mut cfg, &paths());
+        assert!(cfg.get("display_sleep").is_none(), "the default stays out of the file");
+        s.display_sleep = DisplaySleep::QuietHours;
+        s.apply_to(&mut cfg, &paths());
+        assert_eq!(cfg.get("display_sleep"), Some("quiet"));
+    }
+
+    #[test]
+    fn reset_time() {
+        assert_eq!(settings("").reset_time, ResetTime::Both);
+        assert_eq!(settings("reset_time = Time\n").reset_time, ResetTime::Time);
+        assert_eq!(settings("reset_time = both\n").reset_time, ResetTime::Both);
+        assert_eq!(settings("reset_time = on\n").reset_time, ResetTime::Countdown);
+        let codes: Vec<u8> = ResetTime::ALL.iter().map(|r| r.code()).collect();
+        assert_eq!(codes, [0, 1, 2]);
+        for r in ResetTime::ALL {
+            assert_eq!(ResetTime::parse(r.as_str()), r, "round trip");
+        }
+
+        let mut cfg = ConfigFile::parse("");
+        let mut s = Settings::from_config(&cfg, &paths(), None);
+        s.apply_to(&mut cfg, &paths());
+        assert!(cfg.get("reset_time").is_none(), "the default stays out of the file");
+        s.reset_time = ResetTime::Countdown;
+        s.apply_to(&mut cfg, &paths());
+        assert_eq!(cfg.get("reset_time"), Some("countdown"));
+    }
+
+    #[test]
+    fn time_of_day() {
+        let at = |h, m| TimeOfDay::new(h, m).unwrap();
+        assert_eq!(TimeOfDay::parse("23:00"), Some(at(23, 0)));
+        assert_eq!(TimeOfDay::parse(" 7:05 "), Some(at(7, 5)));
+        assert_eq!(TimeOfDay::parse("00:00").map(TimeOfDay::minutes), Some(0));
+        assert_eq!(at(23, 59).minutes(), 1439);
+        for bad in ["", "7", "24:00", "12:60", "7:5", "7:005", "-1:00", "ab:cd", "7.30"] {
+            assert_eq!(TimeOfDay::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(at(7, 5).to_string(), "07:05");
+        assert_eq!((at(23, 59).hour(), at(23, 59).minute()), (23, 59));
+        assert_eq!(TimeOfDay::parse(&at(23, 30).to_string()), Some(at(23, 30)), "round trip");
+    }
+
+    #[test]
+    fn quiet_hours() {
+        let at = |h, m| TimeOfDay::new(h, m).unwrap();
+        assert_eq!(settings("").quiet_hours, QuietHours { from: at(23, 0), to: at(7, 0) });
+        assert_eq!(
+            settings("quiet_from = 22:30\nquiet_to = 6:15\n").quiet_hours,
+            QuietHours { from: at(22, 30), to: at(6, 15) }
+        );
+        assert_eq!(
+            settings("quiet_from = late\nquiet_to = 08:00\n").quiet_hours,
+            QuietHours { from: at(23, 0), to: at(8, 0) },
+            "an unreadable time is its default"
+        );
+
+        let mut cfg = ConfigFile::parse("");
+        let mut s = Settings::from_config(&cfg, &paths(), None);
+        s.apply_to(&mut cfg, &paths());
+        assert!(cfg.get("quiet_from").is_none() && cfg.get("quiet_to").is_none(), "the defaults stay out of the file");
+        s.quiet_hours.to = at(8, 0);
+        s.apply_to(&mut cfg, &paths());
+        assert_eq!((cfg.get("quiet_from"), cfg.get("quiet_to")), (None, Some("08:00")));
+    }
+
+    #[test]
+    fn tap_face() {
+        assert!(settings("").tap_face, "on by default");
+        assert!(!settings("tap_face = off\n").tap_face);
+
+        let mut cfg = ConfigFile::parse("");
+        let mut s = Settings::from_config(&cfg, &paths(), None);
+        s.apply_to(&mut cfg, &paths());
+        assert!(cfg.get("tap_face").is_none(), "the default stays out of the file");
+        s.tap_face = false;
+        s.apply_to(&mut cfg, &paths());
+        assert_eq!(cfg.get("tap_face"), Some("off"));
+    }
+
+    #[test]
     fn menu_bar_usage() {
         assert!(!settings("").menu_bar_usage, "off by default");
         assert!(settings("menu_bar_usage = on\n").menu_bar_usage);
@@ -1580,6 +1990,61 @@ mod tests {
         s.menu_bar_usage = true;
         s.apply_to(&mut cfg, &paths());
         assert_eq!(cfg.get("menu_bar_usage"), Some("on"));
+    }
+
+    #[test]
+    fn keep_awake() {
+        use crate::keep_awake::Mode;
+        assert_eq!(settings("").keep_awake, Mode::Off, "off by default");
+        assert_eq!(settings("keep_awake = on\n").keep_awake, Mode::Forever, "the checkbox's old value is Forever");
+        assert_eq!(settings("keep_awake = yes\n").keep_awake, Mode::Off, "only a known value holds");
+        assert_eq!(settings("keep_awake = 2h\n").keep_awake, Mode::Off);
+        for (text, mode) in [("1h", Mode::Hour1), ("3H", Mode::Hours3), ("7h", Mode::Hours7), ("Claude", Mode::Claude)]
+        {
+            assert_eq!(settings(&format!("keep_awake = {text}\n")).keep_awake, mode, "{text}");
+        }
+        for mode in Mode::ALL {
+            assert_eq!(Mode::parse(mode.as_str()), mode);
+        }
+
+        // The deadline belongs to a timed choice.
+        let timed = settings("keep_awake = 3h\nkeep_awake_until = 1790000000\n");
+        assert_eq!((timed.keep_awake, timed.keep_awake_until), (Mode::Hours3, Some(1_790_000_000)));
+        assert_eq!(settings("keep_awake = 3h\nkeep_awake_until = soon\n").keep_awake_until, None);
+
+        // A deadline left under a choice with no timer (`3h` edited to `on`
+        // by hand) goes with the next save, whatever is saved, so a later
+        // `3h` doesn't find it past and end at once.
+        for stale in ["keep_awake = on\nkeep_awake_until = 1790000000\n", "keep_awake_until = soon\n"] {
+            let mut cfg = ConfigFile::parse(stale);
+            let mut s = Settings::from_config(&cfg, &paths(), None);
+            s.desktop_chime = !s.desktop_chime;
+            s.apply_to(&mut cfg, &paths());
+            assert_eq!(cfg.get("keep_awake_until"), None, "{stale}");
+        }
+        let stale = settings("keep_awake = on\nkeep_awake_until = 1790000000\n");
+        assert_eq!(
+            stale.keep_awake.wish(stale.keep_awake_until),
+            crate::keep_awake::Wish::Forever,
+            "and means nothing"
+        );
+
+        let mut cfg = ConfigFile::parse("");
+        let mut s = Settings::from_config(&cfg, &paths(), None);
+        s.apply_to(&mut cfg, &paths());
+        assert!(cfg.get("keep_awake").is_none(), "the default stays out of the file");
+        s.keep_awake = Mode::Hours7;
+        s.keep_awake_until = Some(1_790_000_000);
+        s.apply_to(&mut cfg, &paths());
+        assert_eq!((cfg.get("keep_awake"), cfg.get("keep_awake_until")), (Some("7h"), Some("1790000000")));
+        let mut s = Settings::from_config(&cfg, &paths(), None);
+        s.keep_awake = Mode::Claude;
+        s.apply_to(&mut cfg, &paths());
+        assert_eq!((cfg.get("keep_awake"), cfg.get("keep_awake_until")), (Some("claude"), None), "the deadline goes");
+        let mut s = Settings::from_config(&cfg, &paths(), None);
+        s.keep_awake = Mode::Off;
+        s.apply_to(&mut cfg, &paths());
+        assert_eq!(cfg.get("keep_awake"), Some("off"));
     }
 
     #[test]

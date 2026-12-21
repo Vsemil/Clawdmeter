@@ -2,9 +2,17 @@
 
 A fork of [HermannBjorgvin/Clawdmeter](https://github.com/HermannBjorgvin/Clawdmeter)
 that turns the device into a desk-side usage monitor in Russian or
-English. Verified on the Waveshare ESP32-S3-Touch-AMOLED-2.16 with the macOS
-app. Every payload key below is additive: upstream firmware ignores them, and
-this firmware behaves like upstream when the app doesn't send them.
+English.
+
+## Based on v2.9.1
+
+- The app and firmware share the upstream reset formats, display schedule
+  and Bluetooth updater. Install the first OTA-capable firmware over USB.
+- The five-minute sleep timer works with a Codex-only account, including
+  when there are no Claude Code hooks. Changing accounts resets the usage
+  comparison so a larger number alone cannot trigger a limit alert.
+- The weekly-only meter names the seven-day window. Long meeting and
+  project names yield space to an alert in a single Bluetooth write.
 
 ## Language
 
@@ -46,7 +54,8 @@ this firmware behaves like upstream when the app doesn't send them.
   `tools/codex-usage-cli` to read local session logs.
 - The model-scoped weekly limit (`f`/`fn`, e.g. Fable) at the right of the
   weekly card, read from the endpoint's `limits[]` entries.
-- The wall-clock reset time after the countdown, where it fits.
+- The countdown and local reset time appear together by default. Choose
+  either one on the Device page. Local reset times account for clock changes.
 - The reason the numbers aren't fresh (`er`: log in again, token expired,
   rate limited, no network) on the status line.
 
@@ -74,8 +83,10 @@ this firmware behaves like upstream when the app doesn't send them.
   swipe never taps.
 - Quiet hours (`quiet_hours`, `quiet_volume`): the app sends `vo`, which
   scales that volume; there is no boot ding.
-- The status line says "Resting" when Claude isn't working, and the screen
-  goes dark after 5 minutes of it with nobody at the device, USB power or not.
+- The screen sleeps after five minutes of rest by default, even on USB.
+  The other choices are a daily schedule with silent alerts, sleep when the
+  Bluetooth connection drops for two minutes, and staying on while plugged
+  in. The reduced-volume hours have their own schedule.
 
 ## A standalone fork
 
@@ -89,7 +100,7 @@ this firmware behaves like upstream when the app doesn't send them.
 ## Desktop app in Russian
 
 - Every window page, the setup wizard and the tray menu follow `lang`
-  (`i18n::tr`/`trf`, English text as the key, tables in `i18n/ru/`). A test
+  (`i18n::tr`/`trf`, English text as the key, tables in `i18n/ru.rs`). A test
   fails on any `tr`/`trf` literal without a translation.
 
 ## Tooling

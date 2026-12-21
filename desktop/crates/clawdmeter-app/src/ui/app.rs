@@ -269,11 +269,11 @@ impl AppView {
         for page in [Page::Overview, Page::Device, Page::Flash] {
             main = main.child(self.nav_item(t, page, badge(page), locked, cx));
         }
-        let mut claude = group().child(
-            div().px(px(10.)).pt(px(18.)).pb(px(6.)).text_size(px(12.5)).text_color(t.mute).child("Claude Code"),
+        let mut integrations = group().child(
+            div().px(px(10.)).pt(px(18.)).pb(px(6.)).text_size(px(12.5)).text_color(t.mute).child(tr("Integrations")),
         );
         for page in [Page::Accounts, Page::Hooks] {
-            claude = claude.child(self.nav_item(t, page, badge(page), locked, cx));
+            integrations = integrations.child(self.nav_item(t, page, badge(page), locked, cx));
         }
         let footer = div()
             .flex()
@@ -309,7 +309,7 @@ impl AppView {
             .border_r_1()
             .border_color(t.line)
             .child(main)
-            .child(claude)
+            .child(integrations)
             .child(div().flex_1())
             .child(self.nav_item(t, Page::Settings, None, locked, cx))
             .child(footer)
@@ -384,6 +384,22 @@ mod tests {
 
     use super::*;
     use crate::ui::flasher::tests::FakeBoard;
+    use crate::ui::overview::MOST_RECENT;
+    use crate::ui::theme::FONT_DISPLAY;
+
+    /// How wide `text` is on one line in `family` at `size` px.
+    fn text_width(window: &Window, text: &str, family: &'static str, size: f32) -> f32 {
+        let run = gpui::TextRun {
+            len: text.len(),
+            font: gpui::font(family),
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = window.text_system().shape_line(SharedString::from(text.to_owned()), px(size), &[run], None);
+        f32::from(line.width)
+    }
 
     fn click(cx: &mut VisualTestContext, selector: &'static str) {
         cx.run_until_parked();
@@ -538,7 +554,7 @@ mod tests {
     }
 
     // With two or more accounts, the Overview's drop-down picks the one the
-    // device shows: a folder, or back to the latest active one. Escape or a
+    // device shows: a folder, or back to Most recent. Escape or a
     // click outside closes it.
     #[gpui::test]
     fn the_overview_picks_the_device_account(cx: &mut TestAppContext) {
@@ -574,8 +590,9 @@ mod tests {
     }
 
     // In the narrowest window, with a long folder chosen, the drop-down's
-    // label gives way: the title keeps its room (Clawd, then at least 150
-    // px) and the refresh button stays in the window.
+    // label gives way: the compact header (Clawd at 3 px cells) keeps the
+    // whole title, the drop-down starts after it and the refresh button
+    // stays in the window.
     #[gpui::test]
     fn a_long_choice_truncates_in_a_narrow_window(cx: &mut TestAppContext) {
         let root = std::env::temp_dir().join(format!("cm-app-narrow-{}", std::process::id()));
@@ -591,10 +608,213 @@ mod tests {
         cx.run_until_parked();
         let menu = cx.debug_bounds("device-account").expect("the drop-down");
         let refresh = cx.debug_bounds("refresh").expect("the refresh button");
-        let page_left = cx.debug_bounds("nav-overview").expect("the sidebar").right() + px(32.);
-        assert!(menu.left() >= page_left + px(96. + 20. + 150.), "{menu:?} runs into the title");
-        assert!(refresh.right() <= px(720.), "{refresh:?}");
+        let title = cx.debug_bounds("overview-title").expect("the title");
+        let whole = cx.update(|window, _| text_width(window, "Searching...", FONT_DISPLAY, 24.));
+        assert!(f32::from(title.size.width) >= whole, "{title:?} cuts \"Searching...\" ({whole} px)");
+        assert!(menu.left() >= title.right(), "{menu:?} runs into the title {title:?}");
+        assert!(refresh.right() <= px(720. - 32.), "{refresh:?}");
+        let clawd = cx.debug_bounds("header-clawd").expect("Clawd");
+        assert_eq!(clawd.size.width, px(72.), "compact below 760 px");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // What the header's one-line texts draw (`widgets::one_line`): with
+    // gpui 0.2.2's own ellipsis the drop-down drew "Mos" and the account
+    // line "~/." in any window. With two accounts and a long folder, the
+    // account line gives way to the drop-down, which reads "Most recent"
+    // in full from the default window up and keeps "Most" in the narrowest
+    // (the test's text system is wider than the real fonts, which fit it
+    // whole there too); each text is whole or a prefix ending in "…".
+    // Narrow, wide, then narrow again, as a resize goes.
+    #[gpui::test]
+    fn the_header_lines_draw_whole_or_with_an_ellipsis(cx: &mut TestAppContext) {
+        use crate::ui::widgets::drawn;
+        let root = std::env::temp_dir().join(format!("cm-app-ellipsis-{}", std::process::id()));
+        let (claude, codex) = (root.join(".claude-personal"), root.join(".codex"));
+        let config = format!("config_dirs = {}\ncodex_dirs = {}\n", claude.display(), codex.display());
+        let (paths, _view, _overview, cx) = overview_window(cx, &root, &config, &claude);
+        let now = clawdmeter_core::unix_now();
+        let snap = ipc::StatusSnapshot {
+            updated_at: now,
+            account: Some(claude.display().to_string()),
+            link: "connected".into(),
+            read_at: Some(now - 120),
+            ..Default::default()
+        };
+        ipc::write_status(&paths, &snap).unwrap();
+        cx.executor().advance_clock(REFRESH * 2);
+        cx.run_until_parked();
+        let sub = "~/.claude-personal · updated 2 min ago";
+        let whole_or_cut = |full: &str, at: f32| {
+            let shown = drawn(full).unwrap_or_else(|| panic!("{full:?} not drawn at {at} px"));
+            let kept = shown.strip_suffix('…').unwrap_or_else(|| {
+                assert_eq!(shown, full, "at {at} px");
+                &shown
+            });
+            assert!(full.starts_with(kept), "at {at} px {full:?} drew {shown:?}");
+            shown
+        };
+        for width in [720., 1200., 880., 720.] {
+            crate::ui::widgets::forget_drawn();
+            cx.simulate_resize(gpui::size(px(width), px(640.)));
+            cx.run_until_parked();
+            let label = whole_or_cut(MOST_RECENT, width);
+            if width >= 880. {
+                assert_eq!(label, MOST_RECENT, "at {width} px");
+            } else {
+                assert!(label.starts_with("Most"), "at {width} px the drop-down drew {label:?}");
+            }
+            let line = whole_or_cut(sub, width);
+            if width >= 1200. {
+                assert_eq!(line, sub, "at {width} px");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // With one account, a long headline beside a long refresh note: the
+    // note gives way (it's cut short) and the refresh button stays at the
+    // page's right edge.
+    #[gpui::test]
+    fn the_note_gives_way_before_the_title(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("cm-app-long-title-{}", std::process::id()));
+        let claude = root.join("acct");
+        let config = format!("config_dirs = {}\ncodex_dirs =\n", claude.display());
+        let (paths, _view, _overview, cx) = overview_window(cx, &root, &config, &claude);
+        let now = clawdmeter_core::unix_now();
+        let snap = ipc::StatusSnapshot {
+            updated_at: now,
+            account: Some(claude.display().to_string()),
+            link: "connected".into(),
+            tray: "Stale".into(),
+            read_at: Some(now - 120),
+            paused_until: Some(now + 3_600),
+            ..Default::default()
+        };
+        ipc::write_status(&paths, &snap).unwrap();
+        cx.executor().advance_clock(REFRESH);
+        cx.run_until_parked();
+        for width in [880., 720.] {
+            cx.simulate_resize(gpui::size(px(width), px(640.)));
+            cx.run_until_parked();
+            let title = cx.debug_bounds("overview-title").expect("the title");
+            let note = cx.debug_bounds("refresh-note").expect("the pause note");
+            assert!(note.left() >= title.right(), "{note:?} runs into the title at {width} px");
+            let refresh = cx.debug_bounds("refresh").expect("the refresh button");
+            assert_eq!(refresh.right(), px(width - 32.), "at {width} px");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Looking for the board, the header reads "Searching" and its dots
+    // (`widgets::Dots`) count up without changing its width. On either side
+    // of the compact header's switch (760 px) and in the narrowest window,
+    // the lines under the title and under the drop-down share a baseline.
+    #[gpui::test]
+    fn the_overview_header_searches_and_lines_up(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("cm-app-searching-{}", std::process::id()));
+        let (claude, work) = (root.join("acct"), root.join("work"));
+        let config = format!("config_dirs = {}, {}\ncodex_dirs =\n", claude.display(), work.display());
+        let (paths, _view, _overview, cx) = overview_window(cx, &root, &config, &claude);
+        let now = clawdmeter_core::unix_now();
+        let snap = ipc::StatusSnapshot {
+            updated_at: now,
+            account: Some(claude.display().to_string()),
+            link: "searching".into(),
+            read_at: Some(now - 60),
+            refresh_at: Some(now + 600),
+            ..Default::default()
+        };
+        ipc::write_status(&paths, &snap).unwrap();
+        cx.executor().advance_clock(REFRESH);
+        cx.run_until_parked();
+        let title = cx.debug_bounds("searching").expect("Searching");
+        for _ in 0..3 {
+            cx.executor().advance_clock(std::time::Duration::from_millis(400));
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("searching"), Some(title), "the same width");
+        }
+        for width in [880., 760., 759., 720.] {
+            cx.simulate_resize(gpui::size(px(width), px(640.)));
+            cx.run_until_parked();
+            let sub = cx.debug_bounds("header-sub").expect("the account line");
+            let note = cx.debug_bounds("refresh-note").expect("the refresh note");
+            assert_eq!((sub.top(), sub.size.height), (note.top(), note.size.height), "at {width} px");
+            let clawd = cx.debug_bounds("header-clawd").expect("Clawd").size.width;
+            assert_eq!(clawd, px(if width < 760. { 72. } else { 96. }), "Clawd at {width} px");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The chime on this computer: a bell and a switch at the page's foot,
+    // the heading as their tooltip; the switch saves `desktop_chime`.
+    #[gpui::test]
+    fn the_overview_switches_the_desktop_chime(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("cm-app-chime-{}", std::process::id()));
+        let claude = root.join("acct");
+        let config = format!("config_dirs = {}\ncodex_dirs =\n", claude.display());
+        let (paths, _view, _overview, cx) = overview_window(cx, &root, &config, &claude);
+        cx.run_until_parked();
+        let switch = cx.debug_bounds("desktop-chime").expect("the switch");
+        cx.simulate_mouse_move(switch.center(), None, Modifiers::none());
+        cx.executor().advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tooltip").is_some(), "hovering the switch names it");
+        let on = || clawdmeter_core::Settings::load(&paths).unwrap().desktop_chime;
+        let before = on();
+        click(cx, "desktop-chime");
+        assert_eq!(on(), !before);
+        click(cx, "desktop-chime");
+        assert_eq!(on(), before);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // A long title ("Bluetooth unavailable") beside the refresh note never
+    // runs under the controls, with one account or several, in the default
+    // and the narrowest window: the note gives way first, and the title
+    // keeps at least 150 px.
+    #[gpui::test]
+    fn a_long_title_stays_clear_of_the_controls(cx: &mut TestAppContext) {
+        for several in [false, true] {
+            let root = std::env::temp_dir().join(format!("cm-app-title-{several}-{}", std::process::id()));
+            let (claude, work) = (root.join("acct"), root.join("work"));
+            let dirs = if several {
+                format!("{}, {}", claude.display(), work.display())
+            } else {
+                claude.display().to_string()
+            };
+            let config = format!("config_dirs = {dirs}\ncodex_dirs =\n");
+            let (paths, _view, _overview, cx) = overview_window(cx, &root, &config, &claude);
+            // No Bluetooth, and a refresh that has to wait.
+            let snap = ipc::StatusSnapshot {
+                updated_at: clawdmeter_core::unix_now(),
+                account: Some(claude.display().to_string()),
+                link: "no_adapter".into(),
+                tray: "Searching".into(),
+                refresh_at: Some(clawdmeter_core::unix_now() + 100),
+                ..Default::default()
+            };
+            ipc::write_status(&paths, &snap).unwrap();
+            cx.executor().advance_clock(REFRESH * 2);
+            cx.run_until_parked();
+            for width in [880., 720.] {
+                cx.simulate_resize(gpui::size(px(width), px(640.)));
+                cx.run_until_parked();
+                let title = cx.debug_bounds("overview-title").expect("the title");
+                let note = cx.debug_bounds("refresh-note").expect("the note");
+                let refresh = cx.debug_bounds("refresh").expect("the refresh button");
+                let at = format!("several {several}, {width} px");
+                let controls_left = if several {
+                    cx.debug_bounds("device-account").expect("the drop-down").left()
+                } else {
+                    note.left()
+                };
+                assert!(title.right() <= controls_left, "{at}: {title:?} runs under the controls");
+                assert!(title.size.width >= px(150.), "{at}: {title:?}");
+                assert!(refresh.right() <= px(width), "{at}: {refresh:?}");
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     // With one account there's nothing to pick: no drop-down.
@@ -624,7 +844,7 @@ mod tests {
             };
             ipc::write_status(&paths, &snap).unwrap();
         };
-        status("v999.0.0");
+        status("v2.99.0");
         let p = paths.clone();
         let (view, cx) = cx.add_window_view(move |window, cx| {
             let overview = cx.new(|cx| OverviewView::new(p.clone(), cx));
@@ -638,16 +858,16 @@ mod tests {
         click(cx, "skip-firmware");
         overview.read_with(cx, |o, _| assert!(!o.update_available(), "no nudge and no Flash badge"));
         let saved = clawdmeter_core::Settings::load(&paths).unwrap().skipped_firmware;
-        assert_eq!(saved.as_deref(), Some("v999.0.0"));
+        assert_eq!(saved.as_deref(), Some("v2.99.0"));
 
         // The same release written without its `v` is still skipped.
-        status("999.0.0");
+        status("2.99.0");
         cx.executor().advance_clock(REFRESH * 2);
         cx.run_until_parked();
         overview.read_with(cx, |o, _| assert!(!o.update_available()));
 
         // A later release nudges again.
-        status("v999.1.0");
+        status("v2.99.1");
         cx.executor().advance_clock(REFRESH * 2);
         cx.run_until_parked();
         overview.read_with(cx, |o, _| assert!(o.update_available()));
@@ -684,6 +904,9 @@ mod tests {
         cx.executor().advance_clock(REFRESH * 2);
         click(cx, "app-update");
         view.read_with(cx, |v, _| assert_eq!(v.page(), Page::Update));
+        // The menu button's label, in a block parent, is drawn whole.
+        let drawn = crate::ui::widgets::drawn;
+        assert_eq!(drawn("Download 999.0.0").as_deref(), Some("Download 999.0.0"));
 
         click(cx, "update-download");
         update.read_with(cx, |u, _| assert!(u.menu_open()));
@@ -704,6 +927,7 @@ mod tests {
         update.update(cx, |u, _| u.show_download_state("v999.0.0", "failed"));
         click(cx, "update-download");
         update.read_with(cx, |u, _| assert!(u.menu_open()));
+        assert_eq!(drawn("Try again").as_deref(), Some("Try again"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

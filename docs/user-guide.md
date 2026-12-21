@@ -60,15 +60,17 @@ bottom row has **Open Clawdmeter** and, on the right, an update icon with an
 orange dot while a newer release is out (it opens **Update** to install the
 new app first, then **Flash** for the board's firmware; skip the app's
 release and it stays hidden until the next one), a speaker
-that turns the chime on this computer on or off (the Overview's **Play a
-chime on this computer** switch), Settings, and a power icon that quits.
+that turns the chime on this computer on or off (the bell switch at the
+foot of the Overview), Settings, and a power icon that quits.
 The board's own alert chime isn't in the tray menu: switch it with **Alert
 chime** on the Device page. On Linux and Windows the menu lists **Refresh
 usage** (greyed out, saying when it can check again, until a check can run),
 **Chime on this computer** (checked while the Overview's switch is on;
 clicking it flips that switch), **Open Clawdmeter**, **Settings…**,
 **Update Clawdmeter to v…** or **Update firmware to v…** and **Quit
-Clawdmeter** instead, with the same conditions. With the pace marker on,
+Clawdmeter** instead, with the same conditions. Every platform's menu also
+has the **Keep awake with the lid closed** submenu
+([below](#keep-awake-with-the-lid-closed)). With the pace marker on,
 their usage rows end with the marker's verdict: *on pace*, *ahead of pace*
 or *at the limit*.
 Without a tray, it uses a window; closing that window quits the app.
@@ -90,6 +92,47 @@ the flasher reports serial-port permission problems and how to resolve them.
 For a browser-based flash, download the board's merged `<env>-<version>.bin`
 from the release. In Chrome or Edge, open [Espressif's web flasher](https://espressif.github.io/esptool-js/),
 connect the board, select the image at address `0x0`, and choose **Program**.
+The web flasher does not check that the image matches the chip on your board.
+Pick the image for your exact board. For example, the S3 and C6 ePaper-1.54
+boards look alike but need different images.
+
+### Update over Bluetooth
+
+Once a board runs firmware that supports it, later updates need no cable.
+With the board connected over Bluetooth, open **Flash** (or follow the
+update notice in the tray or on the Overview): the page leads with **Update
+over Bluetooth**, naming the board, the version it runs and the latest
+release, with connecting a USB cable as the other way. Choose **Update to
+…**, then **Install**. The board asks first ("Update firmware?"): tap its
+screen, or press one of its buttons twice, within 30 seconds. If it goes
+unanswered, wait half a minute before trying again. The app then sends
+the firmware over the existing Bluetooth link, the board shows a progress
+screen, checks the firmware, and restarts into it; the app then confirms the
+new version once the board reconnects. Expect a minute or a few, depending
+on the computer's Bluetooth. Pairing and settings are kept.
+
+- The **Device** page shows **Updates over Bluetooth** next to the
+  connection for a board that takes them; its **Update firmware** button
+  opens Flash.
+- The first firmware with Bluetooth updates has to be installed over USB.
+  Until then the Flash page says so under the USB prompt.
+- Boards with 4 MB of flash (the Sunton ESP32-2432S024C and ESP32-2432S028R,
+  and the non-touch Waveshare ESP32-C6-LCD-1.47) have no room for a second
+  copy of the firmware and update over USB only.
+- The RGB-panel boards (Waveshare ESP32-S3-Touch-LCD-4, LCD-2.1 and LCD-2.8C,
+  the 4848S040 and the SenseCap Indicator D1L) update over USB only for now:
+  writing flash pauses their screen refresh, and a Bluetooth update hasn't
+  been tested on one yet.
+- Keep the board on and near the computer. If the transfer stops partway
+  (the link drops, you choose **Cancel**, or the board loses power), the
+  board keeps the firmware it had.
+- The new firmware is kept once the board has reconnected to your computer
+  and taken the app's first update (or a minute after reconnecting). If it
+  can't get that far, turn the board off and on: it goes back to the
+  previous firmware. A USB flash always works as a fallback.
+- Only the computer the board is paired with can start an update, only with
+  firmware built for that board, and only after someone allows it on the
+  board itself. Nothing is installed without that tap or press.
 
 ## Pair over Bluetooth
 
@@ -130,6 +173,120 @@ Enable **Settings → Start at login** to launch the tray app when you sign in.
 The app uses XDG autostart on Linux, a LaunchAgent on macOS, and a user Run
 entry on Windows.
 
+## Keep awake with the lid closed
+
+Pick how long under **Keep awake with the lid closed** in the tray menu
+and the laptop stays awake when you close its lid, so Claude Code keeps
+working and the device keeps getting its numbers. It also holds off the
+sleep that follows a stretch with no input. The submenu's title shows the
+choice, and what is left of it: *Keep awake with the lid closed: For 3
+hours (2 h 41 min left)*.
+
+| Choice | Stays awake |
+| --- | --- |
+| **Off** | Not at all. The default. |
+| **For 1 hour**, **For 3 hours**, **For 7 hours** | Until that long after you picked it. |
+| **Until Claude stops working** | Until Claude has shown no sign of working for 30 minutes. |
+| **Forever** | Until you pick **Off**. |
+
+When a timed choice or **Until Claude stops working** runs out, the choice
+goes back to **Off**, so nothing keeps the laptop awake again until you
+pick something. If the lid is shut at that moment, a Linux laptop or a Mac
+goes to sleep at once; a Windows laptop sleeps at its own **Sleep after**
+time.
+
+The choice is kept across restarts (`keep_awake` in the config file, and a
+timed choice's end in `keep_awake_until`): a restart before the end
+carries on with what is left, and one after it finds the choice off. It
+works in the tray app only, not with `--daemon`.
+
+**Until Claude stops working** goes by what the app already knows; it asks
+Anthropic for nothing extra. Signs of work, on any of your Claude accounts
+(Codex accounts don't count):
+
+- With the Claude Code hooks installed: a prompt you send or a tool Claude
+  runs. A turn that is still running (a prompt Claude hasn't finished
+  answering) counts as work for up to 10 minutes after its last event, so
+  a long tool call isn't taken for idle. One tool call that runs for more
+  than 40 minutes with nothing else happening does end the hold, and with
+  several sessions at once, one of them finishing can hide another's
+  running turn; pick a timer for those.
+- With or without the hooks: your usage going up between two readings.
+  This is the only sign without the hooks, and it is slow (the app reads
+  usage every few minutes) and counts work on the account from anywhere,
+  not just this computer. The app's own usage check sends a tiny message
+  while your 5-hour window runs, so one point of a rise is put down to
+  each such check: only usage that goes up by more than a point between
+  two checks counts. Steady, light work, and most work on a large plan,
+  doesn't show. Install the hooks, or pick a timer, if that is you.
+
+The 30 minutes start when you pick the choice (picking it again starts
+them over), or when the app starts with it already picked, so it always
+gives Claude half an hour to begin. After the first idle minute the title
+shows the count: *(Claude idle 12 min)*. A failed reading of your usage is
+no sign either way.
+
+A closed laptop that stays awake keeps drawing power and making heat, so
+don't put it in a bag while a choice is on. To keep it from running flat,
+whatever the choice:
+
+- Plugged in, it stays awake for as long as the choice lasts.
+- On battery, it stays awake down to a 20% charge. At 20% the app lets go
+  and the laptop sleeps as usual; it holds again at 25%, or when you plug
+  it in. The title then reads *(paused, battery at 18%)*. A timer keeps
+  running while it is paused. On Windows a laptop whose lid is already
+  shut sleeps at its own **Sleep after** time rather than at once.
+- A charger too weak to keep up counts as on battery while the battery
+  reports that it is draining (Linux and macOS; Windows doesn't say).
+- On battery with a charge that can't be read, it doesn't hold: *(paused on
+  battery)*.
+
+Picking **Off**, a choice running out, quitting the app, logging out and
+shutting down all put the computer back as it was. What that means differs by system:
+
+| System | What the app does | If the app is killed or crashes |
+| --- | --- | --- |
+| Linux | Takes a systemd-logind lock on the lid switch, and asks GNOME, KDE or Xfce not to suspend when idle. No setting is changed. | The system drops both when the app's process ends. |
+| Windows | Sets your power plan's **When I close the lid** to *Do nothing* (plugged in and on battery) and its on-battery **Sleep after** to *Never*, after saving the old values in `keep-awake-restore.json` in the state folder. No admin rights are needed. | A small guard process the app starts while it holds puts the saved values back within moments. A value you changed yourself in the meantime is left alone. |
+| macOS | Sets a flag in the kernel that stops the lid from sleeping the Mac. No admin rights are needed and no setting is written to disk. | The same guard clears the flag. |
+
+If the guard dies with the app (a power cut, or both ended at once), the
+change stays until Clawdmeter next starts: on Windows the laptop then
+doesn't sleep on battery, lid open or shut, and on macOS the lid doesn't
+sleep the Mac until it restarts. Start Clawdmeter once to put it right.
+
+Things to know:
+
+- **KDE Plasma** decides about the lid itself and ignores every such lock.
+  The title reads *(on Plasma, also set the lid to Do nothing)*: set
+  **System Settings → Power Management → When laptop lid closed** to *Do
+  nothing* yourself. The app still holds off idle sleep.
+- **macOS** support is experimental, and the title says so. The flag is
+  not a documented part of macOS: on some Macs it is reported to have no
+  effect, and macOS may clear it when the power source changes, so a Mac
+  can still go to sleep when you plug or unplug it with the lid shut.
+  Another keep-awake app that uses the same flag and Clawdmeter will clear
+  each other's.
+- **Windows:** if your organisation's policy sets the lid action, the title
+  reads *(unavailable)* and nothing is changed. If you switch power plans
+  while a choice is on, the old plan is put back and the new one edited.
+  If something else sets the lid action back while a choice is on (a
+  vendor's power tool, a reset of the power plans, you in Control Panel),
+  the app leaves that value alone, then and when the choice ends, and the
+  title reads *(not holding: the lid setting was changed elsewhere)*, with
+  *while plugged in* or *on battery* when only one of the two was changed.
+  Some laptops with Modern Standby are reported to enter standby on a lid
+  close whatever the lid action says; on those this may not be enough,
+  above all on battery.
+- *(can't confirm it is holding)* means the app couldn't check its hold
+  for about a minute. It keeps the hold rather than risk putting a closed
+  laptop to sleep, and the note goes when a check works again.
+- *(unavailable)* means the system refused; `daemon.log` says why, and the
+  app tries again by itself.
+- With no tray (GNOME without the AppIndicator extension), set
+  `keep_awake` in the config file: `1h`, `3h`, `7h`, `claude` or `on`
+  (Forever). A timed value starts when the app reads it.
+
 ## On the device
 
 | Meters | Show | Screensaver | Attention |
@@ -140,7 +297,7 @@ entry on Windows.
 **Animation silliness** on the Device page sets how lively Clawd is. **No-nonsense**
 keeps him still in his corner: no shows, no screensaver, no idle acts or
 reactions, and the status line changes its word once a minute with a still
-spinner. Taps and alerts still get their reaction. **Some-nonsense** (the
+spinner. Taps (unless **Face on tap** is off) and alerts still get their reaction. **Some-nonsense** (the
 default) is the behaviour described here. **All-nonsense** earns shows
 sooner, on lighter work, and has him act up far more often. A line under
 the slider says what the chosen level does. **Attention animation** sets how
@@ -154,6 +311,13 @@ gone, so the line sits at 40%. The bar is green while usage is at or behind
 the line, amber when it's ahead, and red at the limit. Off (the default),
 the bars go amber at 50% and red at 80%. A bar with no reset time yet keeps
 those colours, and spend-capped accounts are unchanged.
+
+**Reset time** sets how the Overview and device show the next reset: the countdown
+("Resets in 4h 16m"), the time ("Resets at 4:40pm", or "Resets Thu 9:00pm"
+a day or more out), or both ("Resets 4h 16m (4:40pm)", the default).
+It follows the **Clock**'s 12 or 24 hours, or this computer's while the
+clock is off. On a board whose cards are too narrow for a line with both, it
+shows the time alone, and the countdown where even the time doesn't fit.
 
 **Colors** sets the board's palette. **System theme**, the default, follows
 this computer's light or dark mode: the board shows **Dark** (its own
@@ -195,19 +359,27 @@ latest. With no Fable reading yet there's no strip. The e-paper board
 doesn't draw it.
 
 **Several accounts.** With more than one account on the Accounts page, the
-device shows one at a time. By default it's the latest active account: the
+device shows one at a time. By default it's the most recent account: the
 one whose usage increased most recently (weekly usage, on an account with no
 5-hour limit). To keep one account on the device, pick it in the drop-down
 at the top right of the Overview, or under **Show on device** in the tray
 menu (its title names the current choice); the device switches within a couple of seconds and stays on it. Pick
-**Latest active account** to go back. With a single account neither shows. While the
+**Most recent** to go back. With a single account neither shows. A
+board button set to **Next account** (see Buttons) steps through the same
+choices as the drop-down: **Most recent**, then each account, round again
+(an account that can't be read is passed over). When the account on the
+device changes, the board names it on its status line for a few seconds, as
+`Auto: ~/.claude` for the most recent account, and every now and then it
+shows the name there instead of one of its words, so a glance tells you
+whose numbers they are. Boards with the minimal display don't, and with a
+single account nothing changes. While the
 chosen account can't be read (not checked yet, its last three checks
 failed, or a Codex account's sign-in has ended), the device shows the automatic choice
-instead, and goes back to the chosen account once it reads. The board can't
-tell two Claude accounts apart yet: after a switch between them it may take
-a drop in usage for a reset (the reset chime, if it's on, and Clawd's
-reaction) and a rise for heavy use. Automatic switching between Claude
-accounts does the same.
+instead, and goes back to the chosen account once it reads. A switch
+between Claude accounts doesn't read as a reset or as heavy use on the
+board. Firmware older than this change can still take the drop for a reset
+and play the reset chime, and so can a board told about two folders whose
+names end in the same 22 characters.
 
 **Codex accounts (a trial).** With the Codex CLI signed in to ChatGPT, its
 folder (`~/.codex`, or `$CODEX_HOME`) is picked up as an account on its own;
@@ -231,7 +403,37 @@ The device boots to the meters. Clawd performs his shows right on them,
 in front of the panels. Tap a show or the screensaver to send him back to
 his seat.
 Tap the meters to bring Clawd's face up to the glass; tap again to send him
-back. A tap that wakes a sleeping panel only wakes it.
+back. **Face on tap** on the Device page turns that off, and **Screensaver**
+sets how long the device sits quiet before his face comes up on its own
+(Off, 2, 5, 10 or 30 minutes). A tap that wakes a sleeping panel only wakes it.
+
+On battery the panel always has a 30-minute inactivity timeout.
+**Display sleep** on the Device page also applies on USB power.
+
+- **After 5 min** is the default. The screen turns off after five minutes
+  of rest. A touch, a new alert or renewed activity wakes it. When only
+  Codex is running, a change in a usage percentage counts as activity.
+  Repeated readings with the same percentages let the screen sleep.
+- **Off** keeps the screen on while plugged in.
+- **Quiet hours**: dark between two times of day (23:00 to 07:00 unless you
+  pick others), whatever the computer and its sessions are doing. Prompts and
+  alerts don't light it, and the chimes stay silent. The device counts the
+  hours down itself, so they hold while the computer is off; after a restart
+  of the device they start once the app has connected, and after a clock
+  change (daylight saving) they are an hour off until it does.
+- **With computer**: dark once the Bluetooth link to the computer has been
+  down for 2 minutes, lit again when it reconnects. The device doesn't detect
+  the computer sleeping: it goes by the link, which drops when the computer
+  sleeps, is switched off, turns Bluetooth off or goes out of range. A
+  computer that stays awake and connected keeps the panel lit.
+
+During **Quiet hours** and **With computer** sleep a touch or a button
+lights the panel for 30 seconds. E-paper boards keep their picture.
+
+For a lower volume at night without switching the screen off, set
+`quiet_hours = 21:00-09:00` and `quiet_volume = 10` in the config.
+The hours for sound and the hours for the screen are independent. If the
+screen's quiet hours overlap, the device stays silent during the overlap.
 
 The device names what the session is waiting for in one short line:
 **Question for you**, **Permission needed!**, **Waiting for you!** (an idle
@@ -276,8 +478,11 @@ Click one to change it:
 - **Media**: Play/Pause, Previous, Next, Volume down, Volume up or Mute.
   Volume repeats while you hold the button.
 - **Other**: **Brightness** cycles the screen brightness, so a board without
-  a PWR button can have one; **Nothing** leaves the button to wake the
-  screen.
+  a PWR button can have one; **Next account** picks the next choice in the
+  Overview's drop-down (offered once you have two or more accounts; the
+  board names it for a moment); **Nothing** leaves the button to wake the
+  screen. Next account needs firmware with it: older firmware ignores it and
+  the button keeps what it did before.
 - **Shortcut**: a keyboard shortcut of your own. Click the shortcut field
   (or Record) and press the keys, such as Ctrl+Shift+M or Cmd+Shift+M for
   Teams mute, Alt+A for Zoom, or Win+Alt+K for the Windows 11 microphone.
@@ -328,11 +533,21 @@ seconds and preserves comments and unknown keys when saving.
 | `reset_chime` | `off` | Play a chime or buzzer on devices with supported hardware, when the session usage resets. The older `chime` key still works. |
 | `alert_chime` | `off` | Play a chime or buzzer on devices with supported hardware, when Claude needs you. The older `beep` key still works. |
 | `desktop_chime` | `off` | Play the same chime on this computer when Claude needs you. Follows `alert_on`. |
+| `keep_awake` | `off` | Keep this computer awake with the lid closed, down to a 20% charge on battery, and for how long: `off`, `1h`, `3h`, `7h`, `claude` (until Claude stops working) or `on` (Forever). The tray menu's **Keep awake with the lid closed** submenu; see [above](#keep-awake-with-the-lid-closed). The tray app only. |
+| `keep_awake_until` | unset | When a `1h`, `3h` or `7h` choice ends, as unix seconds. The app writes it with the choice; a time already past switches `keep_awake` off, and one further off than the choice lasts starts the choice over from now. Under any other choice the app removes the key. |
 | `clock` | `off` | `auto`, `12`, or `24` replaces the device's Usage title with a clock. |
 | `liveliness` | `3` | How lively Clawd is, `1` (No-nonsense) to `5` (All-nonsense). Set with **Animation silliness** on the Device page. |
 | `attention_anim` | `2m` | How long Clawd points and waves for an alert: `off`, `10s`, `30s` or `2m`. The alert itself is unchanged. Set with **Attention animation** on the Device page. |
 | `pace_marker` | `off` | `on` marks the elapsed share of each usage window on the device's bars and colours them by pace. Set with **Pace marker** on the Device page. |
 | `meeting_title` | `on` | Today's next meeting from `calendar` in place of the device's title or clock, scrolling when it doesn't fit; `off` keeps the title. Set with **Next meeting** on the Device page. |
+| `lang` | `en` | The app and device share a language. Choose English (`en`) or Russian (`ru`) on the Device page. |
+| `reset_time` | `both` | How the Overview and device show resets: `countdown`, `time` (the time of the reset) or `both`. Set with **Reset time** on the Device page. |
+| `screensaver` | `10m` | How long the device sits quiet before Clawd's face covers the meters: `2m`, `5m`, `10m`, `30m`, or `off` for never. Set with **Screensaver** on the Device page. |
+| `tap_face` | `on` | `off` stops a tap on the meters from bringing Clawd's face up. Set with **Face on tap** on the Device page. |
+| `display_sleep` | `idle` | Select `idle` for five minutes of rest, `quiet` for a daily schedule, `computer` for two minutes without Bluetooth, or `off` to stay lit on USB. |
+| `quiet_hours` | unset | Optional local time range for reduced volume, for example `21:00-09:00`. |
+| `quiet_volume` | `10` | Percentage of the device volume during `quiet_hours` (0–100). |
+| `quiet_from`, `quiet_to` | `23:00`, `07:00` | The quiet hours of `display_sleep = quiet`, 24-hour `HH:MM` in this computer's time; they run past midnight when `quiet_to` is the earlier, and the same time for both means never. Set with the hour and minute fields under **Display sleep** on the Device page. |
 | `menu_bar_usage` | `off` | macOS: `on` shows the higher of the session and weekly percentages beside the menu bar icon (spend, on a spend-capped account), so the limit closest to stopping you. Set with **Show usage in the menu bar** on the Settings page. |
 | `theme` | `system` | The device's colours, Clawd's included: `system` (Dark or Light, following this computer's light or dark mode, and switching when it does; `clawd`, the old default, means the same), `dark` (the board's own palette), `light`, `catppuccin_mocha`, `dracula`, `gruvbox`, `monokai`, `nord`, `one_dark`, `solarized` (Solarized Dark or Light, following the mode like `system`), `solarized_dark`, `solarized_light`, `tokyo_night`, or `custom` for the `color_*` keys below. Set with **Colors** on the Device page. |
 | `color_<name>` | the default palette | The custom theme's colours as `rrggbb` (no `#`, which starts a comment): `color_bg`, `color_panel`, `color_text`, `color_dim`, `color_accent`, `color_green`, `color_amber`, `color_red`, `color_bar_bg`, `color_clawd`, `color_eye`, `color_fable` (the Fable strip in the weekly bar). Used only with `theme = custom` and kept while a preset is chosen. Set with **Custom +** under **Colors** on the Device page (a swatch or a typed hex code). The first time, Custom starts from the theme you're on and writes all twelve keys; from then on it keeps its own colours. A custom theme saved before `color_fable` existed starts it at the Dark theme's violet. |
@@ -433,6 +648,9 @@ device address to try first.
   to use a window instead.
 - **Cannot write firmware:** check the USB data cable and follow the Flash
   page's serial-port permission instructions.
+- **A Bluetooth update stops or doesn't start:** keep the board close to the
+  computer and check that Clawdmeter is running in the menu bar or tray (the
+  update goes over its link), then retry. A USB flash always works.
 - **Cannot reconnect:** check pairing in your OS's Bluetooth settings.
   On the LCD-4, hold the pairing hint on the touchscreen for five seconds
   to clear pairing; its PWR key is a hardware reset.

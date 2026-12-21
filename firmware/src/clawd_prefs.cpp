@@ -10,6 +10,7 @@
 #include "mascot.h"
 #include "performer.h"
 #include "button_action.h"
+#include "idle.h"
 #include "hal/board_caps.h"
 #include <Preferences.h>
 #include <Arduino.h>
@@ -25,6 +26,16 @@ static const int32_t BTN_DEFAULTS[BTN_SLOT_COUNT] = {
 static int32_t btn_actions[BTN_SLOT_COUNT] = {
     BTN_ACT_PRIMARY_DEFAULT, BTN_ACT_SECONDARY_DEFAULT, BTN_ACT_PWR_DEFAULT,
 };
+static DisplaySleepMode display_sleep = DISPLAY_SLEEP_OFF;
+static ResetTimeMode reset_time = RESET_TIME_BOTH;
+
+// E-paper holds its picture: there is nothing to darken, so it keeps off.
+static bool display_sleep_apply(DisplaySleepMode mode) {
+    if (board_caps().mono_panel || mode == display_sleep) return false;
+    display_sleep = mode;
+    idle_set_sleep_mode(mode);
+    return true;
+}
 
 void clawd_prefs_init(void) {
     Preferences prefs;
@@ -33,15 +44,25 @@ void clawd_prefs_init(void) {
     const int attn = prefs.getUChar("attn_anim", CLAWD_ATTN_ANIM_DEFAULT_S);
     volume_pct = volume_clamp(prefs.getUChar("volume", 100));
     const bool pace = prefs.getUChar("pace_mark", 0) != 0;
+    const ResetTimeMode reset = reset_time_mode_clamp(prefs.getUChar("reset_time", RESET_TIME_BOTH));
+    const int saver = prefs.getUChar("ss_min", CLAWD_SCREENSAVER_DEFAULT_MIN);
+    const bool tap = prefs.getUChar("tap_face", 1) != 0;
+    const DisplaySleepMode sleep = display_sleep_mode_clamp(prefs.getUChar("disp_sleep", DISPLAY_SLEEP_IDLE));
     for (int i = 0; i < BTN_SLOT_COUNT; i++)
         btn_actions[i] = button_action_clamp(prefs.getInt(BTN_KEYS[i], BTN_DEFAULTS[i]), BTN_DEFAULTS[i]);
     prefs.end();
     director_set_liveliness(clawd_liveliness_clamp(lively));
     director_set_attn_anim(clawd_attn_anim_clamp(attn));
     pace_marker_set(pace);
-    Serial.printf("Device prefs init: liveliness %d, attention animation %d s, pace marker %s, "
-                  "volume %d%%, buttons 0x%lx 0x%lx 0x%lx\n",
-                  clawd_liveliness(), clawd_attn_anim(), pace ? "on" : "off", volume_pct,
+    reset_time = reset;
+    ui_set_reset_time(reset);
+    director_set_screensaver(clawd_screensaver_clamp(saver));
+    director_set_tap_face(tap);
+    display_sleep_apply(sleep);
+    Serial.printf("Device prefs init: liveliness %d, attention animation %d s, pace marker %s, reset time %d, screensaver %d min, "
+                  "face on tap %s, display sleep %d, volume %d%%, buttons 0x%lx 0x%lx 0x%lx\n",
+                  clawd_liveliness(), clawd_attn_anim(), pace ? "on" : "off", (int)reset, clawd_screensaver(), tap ? "on" : "off",
+                  (int)display_sleep_get(), volume_pct,
                   (unsigned long)btn_actions[0], (unsigned long)btn_actions[1], (unsigned long)btn_actions[2]);
 }
 
@@ -142,6 +163,44 @@ void pace_marker_set(bool on) {
 }
 
 bool pace_marker_get(void) { return pace_marker; }
+
+void reset_time_set(ResetTimeMode mode) {
+    mode = reset_time_mode_clamp(mode);
+    if (mode == reset_time) return;
+    reset_time = mode;
+    ui_set_reset_time(mode);
+    save("reset_time", (uint8_t)mode);
+    Serial.printf("Reset time: %d\n", (int)mode);
+}
+
+ResetTimeMode reset_time_get(void) { return reset_time; }
+
+void screensaver_set(int minutes) {
+    minutes = clawd_screensaver_clamp(minutes);
+    if (minutes == clawd_screensaver()) return;
+    director_set_screensaver(minutes);
+    save("ss_min", (uint8_t)minutes);
+    Serial.printf("Screensaver: %d min\n", minutes);
+}
+
+int screensaver_get(void) { return clawd_screensaver(); }
+
+void tap_face_set(bool on) {
+    if (on == clawd_tap_face()) return;
+    director_set_tap_face(on);
+    save("tap_face", on ? 1 : 0);
+    Serial.printf("Face on tap: %s\n", on ? "on" : "off");
+}
+
+bool tap_face_get(void) { return clawd_tap_face(); }
+
+void display_sleep_set(DisplaySleepMode mode) {
+    if (!display_sleep_apply(mode)) return;
+    save("disp_sleep", (uint8_t)mode);
+    Serial.printf("Display sleep: %d\n", (int)mode);
+}
+
+DisplaySleepMode display_sleep_get(void) { return display_sleep; }
 
 void button_action_set(ButtonSlot slot, int32_t action) {
     if (slot < 0 || slot >= BTN_SLOT_COUNT) return;

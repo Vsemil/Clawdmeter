@@ -18,6 +18,8 @@
 #include "signals.h"
 #include "pace.h"
 #include "fable.h"
+#include "account_line.h"
+#include "reset_time.h"
 
 // Where everything goes, from the panel's shape (layout.h). Computed once in
 // ui_init() and treated as const for the rest of the program; a new panel
@@ -26,7 +28,8 @@ static Layout L = {};
 
 static_assert(LAYOUT_LOGO_SLOT == LOGO_HEIGHT && LAYOUT_LOGO_SLOT_SMALL == LOGO_SMALL_HEIGHT, "logo slot");
 static_assert(LAYOUT_LOGO_W == CLAWD_STILL_W && LAYOUT_LOGO_W_SMALL == CLAWD_STILL_SMALL_W, "corner Clawd");
-static_assert(LAYOUT_BATT_W == ICON_BATTERY_W && LAYOUT_BATT_W_SMALL == ICON_BATTERY_SMALL_W, "battery icon");
+static_assert(LAYOUT_BATT_W == ICON_BATTERY_W && LAYOUT_BATT_W_MID == ICON_BATTERY_MID_W
+              && LAYOUT_BATT_W_SMALL == ICON_BATTERY_SMALL_W, "battery icon");
 
 // Anthropic brand palette — design tokens live in theme.h
 #include "theme.h"
@@ -135,6 +138,7 @@ static const uint32_t DATA_FRESH_MS = 90000;  // usage counts as "live" within t
 static lv_image_dsc_t logo_dsc;
 static bool     s_ble_connected = false;   // cached BLE connection state
 static uint32_t connected_at_ms = 0;       // when we last entered CONNECTED ("Connected" dwell)
+static const uint32_t CONNECTED_SHOW_MS = 5000;   // how long "Connected" holds the status line
 
 // Animation state
 static uint32_t anim_last_ms = 0;
@@ -144,6 +148,18 @@ static uint8_t anim_msg_idx = 0;    // counts verb changes (the stale line alter
 static uint8_t anim_verb_idx = 0;   // the verb shown: the next one that fits the line
 static uint32_t anim_msg_start = 0;
 static const char* frozen_shown = nullptr;   // spinner held still: the word on screen
+// The account on the device (`an`, `al`; ui_set_account), named on the
+// status line for a moment after a switch and, as a reminder, in place of
+// every third verb (the rules: account_line.h). `account_text` is what
+// follows the glyph, fitted once per name; `account_rev` counts changes to
+// what the name line shows (a moment, another name), so it redraws where
+// the text pointer alone wouldn't change.
+static char     account_name[25] = "";
+static bool     account_auto = false;
+static char     account_text[40] = "";
+static AccountMoments account_moments = {};
+static uint32_t account_rev = 0;
+static uint32_t account_drawn_rev = 0;
 
 static const char* const spinner_frames[] = {
     "\xC2\xB7", "\xE2\x9C\xBB", "\xE2\x9C\xBD",
@@ -155,6 +171,44 @@ static const char* const spinner_frames[] = {
 static const uint16_t spinner_ms[SPINNER_COUNT] = {
     260, 130, 130, 130, 130, 260,
 };
+
+// The widest spinner frame: the account's name is fitted after it, so it
+// fits whichever frame it's drawn with.
+static const char* widest_spinner(void) {
+    static const char* widest = nullptr;
+    if (!widest) {
+        widest = spinner_frames[0];
+        for (const char* f : spinner_frames)
+            if (layout_text_width(L.status_font, f) > layout_text_width(L.status_font, widest)) widest = f;
+    }
+    return widest;
+}
+
+static int32_t status_text_width(const char* text, void*) {
+    return layout_text_width(L.status_font, text);
+}
+
+void ui_set_account(const char* name, bool auto_mode, bool announce) {
+    if (!name) name = "";
+    if (strcmp(name, account_name) != 0 || auto_mode != account_auto) {
+        snprintf(account_name, sizeof(account_name), "%s", name);
+        account_auto = auto_mode;
+        account_fit(account_text, sizeof(account_text), account_name, account_auto, widest_spinner(),
+                    L.status_w, status_text_width, nullptr);
+        account_rev++;
+    }
+    if (announce && account_name[0]) {
+        account_moment_start(&account_moments, lv_tick_get());
+        account_rev++;
+    }
+}
+
+// The name could take the status line: there is one, and the board is
+// connected with live numbers. Never in minimal mode, whose status line
+// changes only with the state.
+static bool account_can_show(void) {
+    return account_name[0] && !minimal_mode() && s_ble_connected && view_state == 2;
+}
 
 #define ANIM_MSG_COUNT ((uint8_t)S->word_count)   // the verbs: ui_text.h
 
@@ -325,47 +379,71 @@ static void place_fable(const FableOverlay& f, int fable_pct, int value) {
 
 static void hide_fable(const FableOverlay& f) { lv_obj_add_flag(f.clip, LV_OBJ_FLAG_HIDDEN); }
 
-// `none`: what a missing reset time means (-1 in the payload): the session
-// window hasn't started, the weekly one is unknown.
-static void format_reset_time(int mins, char* buf, size_t len, const char* none) {
-    if (mins < 0) {
-        snprintf(buf, len, "%s", none);
-    } else if (mins < 60) {
-        snprintf(buf, len, L.reset_short ? S->reset_short[0] : S->reset_m, mins);
-    } else if (mins < 1440) {
-        snprintf(buf, len, L.reset_short ? S->reset_short[1] : S->reset_hm, mins / 60, mins % 60);
-    } else {
-        snprintf(buf, len, L.reset_short ? S->reset_short[2] : S->reset_dh, mins / 1440, (mins % 1440) / 60);
+static ResetTimeMode reset_time_mode = RESET_TIME_BOTH;
+// The reset lines' time, as of the last payload: the title clock's (`t`), else
+// `lt`, which the app sends while the title clock is off. 0 = none.
+static long reset_epoch = 0;
+
+static int reset_font_width(const char* s, void*) { return layout_text_width(L.reset_font, s); }
+
+// The mode a reset line is drawn in: the chosen one if its widest line of
+// that form (under a day, or a day or more out) fits the narrower card, else
+// Both's time alone, else the countdown. Both cards get the same answer for
+// the same form.
+static ResetTimeMode shown_reset_time(bool day, int fmt) {
+    if (reset_time_mode == RESET_TIME_COUNTDOWN || reset_epoch <= 0) return RESET_TIME_COUNTDOWN;
+    const int w0 = L.card[0].w, w1 = L.card[1].w;
+    const int inner = (w1 > 0 && w1 < w0 ? w1 : w0) - 2 * L.pad_x;
+    // Measuring every digit takes a few hundred glyph lookups: keep each
+    // form's answer until the mode, the clock format or the room changes.
+    static int fit_key = -1;
+    static ResetTimeMode shown[2];
+    const int key = (inner << 8) | (fmt << 2) | reset_time_mode;
+    if (key != fit_key) {
+        for (int d = 0; d < 2; d++)
+            shown[d] = reset_time_shown(reset_time_mode, fmt, d, reset_font_width, nullptr, inner);
+        fit_key = key;
     }
+    return shown[day];
 }
 
-// " (Sun 00:20)": when a window resets on the wall clock, from the app's
-// local epoch `t` (0: no clock, nothing). The weekday only for resets a day
-// or more away. 12-hour clocks say "4:20 PM".
-static void reset_clock_suffix(int mins, long epoch, int fmt, bool weekday, char* out, size_t len) {
-    out[0] = 0;
-    if (mins < 0 || epoch <= 0) return;
-    const time_t at = (time_t)(epoch + (long)mins * 60);
-    struct tm tmv;
-    gmtime_r(&at, &tmv);   // the epoch is already local wall-clock time
-    char hm[12];
-    if (fmt == 12) {
-        const int h12 = tmv.tm_hour % 12 ? tmv.tm_hour % 12 : 12;
-        snprintf(hm, sizeof(hm), "%d:%02d %s", h12, tmv.tm_min, tmv.tm_hour < 12 ? "AM" : "PM");
-    } else {
-        snprintf(hm, sizeof(hm), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
-    }
-    if (weekday && mins >= 1440) snprintf(out, len, " (%s %s)", S->weekday[tmv.tm_wday], hm);
-    else                         snprintf(out, len, " (%s)", hm);
+// `shift`: minutes a daylight-saving change moves the clock before the reset
+// (`so`/`wo`). `none`: what a missing reset time means (-1 in the payload):
+// the session window hasn't started, the weekly one is unknown.
+static void format_reset_time(int mins, int shift, int fmt, char* buf, size_t len, const char* none) {
+    reset_time_format(buf, len, shown_reset_time(mins >= 1440, fmt), mins, reset_epoch, shift, fmt, none, L.reset_short);
 }
 
-// The reset line, as much of it as fits `room` px in `f`: the countdown,
-// then " (wall-clock time)" when it fits too.
-static void fit_reset_line(char* buf, size_t len, const char* suffix, const lv_font_t* f, int room) {
-    if (!suffix[0]) return;
-    char with[128];
-    snprintf(with, sizeof(with), "%s%s", buf, suffix);
-    if (layout_text_width(f, with) <= room) snprintf(buf, len, "%s", with);
+static void draw_session_reset(const UsageData* d) {
+    char buf[48];
+    format_reset_time(d->session_reset_mins, d->session_shift, d->clock_fmt, buf, sizeof(buf),
+                      d->weekly_only ? "---" : S->not_started);
+    lv_label_set_text(lbl_session_reset, buf);
+}
+
+static void draw_weekly_reset(const UsageData* d) {
+    char buf[48];
+    format_reset_time(d->weekly_reset_mins, d->weekly_shift, d->clock_fmt, buf, sizeof(buf), "---");
+    lv_obj_add_flag(lbl_weekly_scoped, LV_OBJ_FLAG_HIDDEN);
+    if (!d->codex && d->scoped_pct >= 0 && d->scoped_name[0]) {
+        char scoped[32];
+        snprintf(scoped, sizeof(scoped), "%s %d%%", d->scoped_name, d->scoped_pct);
+        const int room = L.card[1].w - 2 * L.pad_x - layout_text_width(L.reset_font, scoped) - 16;
+        // Prefer the model limit to the optional second time.
+        char compact[48];
+        reset_time_format(compact, sizeof(compact), RESET_TIME_COUNTDOWN, d->weekly_reset_mins,
+                          0, 0, d->clock_fmt, "---", true);
+        if (reset_time_mode != RESET_TIME_TIME && layout_text_width(L.reset_font, buf) > room &&
+            layout_text_width(L.reset_font, compact) <= room)
+            snprintf(buf, sizeof(buf), "%s", compact);
+        if (layout_text_width(L.reset_font, buf) <= room) {
+            lv_label_set_text(lbl_weekly_scoped, scoped);
+            lv_obj_set_style_text_color(lbl_weekly_scoped, pct_color((float)d->scoped_pct), 0);
+            lv_obj_clear_flag(lbl_weekly_scoped, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    lv_obj_set_style_text_font(lbl_weekly_reset, L.reset_font, 0);
+    lv_label_set_text(lbl_weekly_reset, buf);
 }
 
 static lv_obj_t* make_panel(lv_obj_t* parent, int x, int y, int w, int h) {
@@ -437,7 +515,16 @@ static lv_obj_t* make_pill(lv_obj_t* parent, const char* text) {
 }
 
 static void init_battery_icons(void) {
-    if (L.small_icons) {
+    if (L.batt_w == LAYOUT_BATT_W_MID) {
+        init_icon_dsc_rgb565a8(&battery_dscs[0], ICON_BATTERY_MID_W, ICON_BATTERY_MID_H, icon_battery_mid_data);
+        init_icon_dsc_rgb565a8(&battery_dscs[1], ICON_BATTERY_LOW_MID_W, ICON_BATTERY_LOW_MID_H, icon_battery_low_mid_data);
+        init_icon_dsc_rgb565a8(&battery_dscs[2], ICON_BATTERY_MEDIUM_MID_W, ICON_BATTERY_MEDIUM_MID_H, icon_battery_medium_mid_data);
+        init_icon_dsc_rgb565a8(&battery_dscs[3], ICON_BATTERY_FULL_MID_W, ICON_BATTERY_FULL_MID_H, icon_battery_full_mid_data);
+        init_icon_dsc_rgb565a8(&battery_dscs[4], ICON_BATTERY_CHARGING_MID_W, ICON_BATTERY_CHARGING_MID_H, icon_battery_charging_mid_data);
+        init_icon_dsc_rgb565a8(&battery_dscs[5], ICON_PLUG_ZAP_MID_W, ICON_PLUG_ZAP_MID_H, icon_plug_zap_mid_data);
+        return;
+    }
+    if (L.batt_w == LAYOUT_BATT_W_SMALL) {
         init_icon_dsc_rgb565a8(&battery_dscs[0], ICON_BATTERY_SMALL_W, ICON_BATTERY_SMALL_H, icon_battery_small_data);
         init_icon_dsc_rgb565a8(&battery_dscs[1], ICON_BATTERY_LOW_SMALL_W, ICON_BATTERY_LOW_SMALL_H, icon_battery_low_small_data);
         init_icon_dsc_rgb565a8(&battery_dscs[2], ICON_BATTERY_MEDIUM_SMALL_W, ICON_BATTERY_MEDIUM_SMALL_H, icon_battery_medium_small_data);
@@ -489,7 +576,7 @@ static lv_obj_t* make_usage_panel(lv_obj_t* parent, const LayoutRect& r, const c
 static void apply_pair_text(void) {
     if (!pair_lines[0]) return;
     const bool pwr = board_caps().has_pwr_button;
-    const char* const* lines = pwr ? S->pair_pwr : S->pair_touch;
+    const char* const* lines = pwr ? (board_caps().pwr_button_is_boot ? S->pair_boot : S->pair_pwr) : S->pair_touch;
     const char* note = "";
     // Only the touch hold talks back; the PWR hint stays as it is.
     if (!pwr && pair_hint == PAIR_HINT_HOLDING) note = S->pair_holding;
@@ -1031,6 +1118,15 @@ void ui_set_pace_marker(bool on) {
     if (have_last_data) apply_bar_colors(&last_data);
 }
 
+// Redraws the reset lines from the last numbers, as ui_update() would.
+void ui_set_reset_time(ResetTimeMode mode) {
+    if (mode == reset_time_mode) return;
+    reset_time_mode = mode;
+    if (!have_last_data || last_data.enterprise) return;
+    draw_session_reset(&last_data);
+    if (!codex_resets_card(&last_data)) draw_weekly_reset(&last_data);
+}
+
 void ui_apply_theme(void) {
     for (int i = 0; i < n_themed; i++) paint(themed[i]);
     apply_pair_text();   // its last line follows the hold state
@@ -1070,6 +1166,7 @@ void ui_update(const UsageData* data) {
         if (!title_meeting[0]) clock_last_min = -1;   // the clock (if on) redraws on the next tick
         apply_title_font();
     }
+    reset_epoch = data->clock_epoch > 0 ? data->clock_epoch : data->reset_epoch;
 
     int s_pct = (int)(data->session_pct + 0.5f);
     const bool resets_card = codex_resets_card(data);
@@ -1093,10 +1190,9 @@ void ui_update(const UsageData* data) {
         if (panel_weekly) lv_obj_clear_flag(panel_weekly, LV_OBJ_FLAG_HIDDEN);
     } else {
         // No 5-hour limit (verified Ultra): the week moves up into the first
-        // card and the second card goes away. A Codex account's main meter is
-        // "Codex", whichever window it is.
+        // card. Include the provider's window on the main meter where it fits.
         lv_obj_set_style_text_font(lbl_session_pct, L.pct_font, 0);
-        lv_label_set_text(lbl_session_label, L.pills[data->codex ? 4 : data->weekly_only ? 1 : 0]);
+        lv_label_set_text(lbl_session_label, data->codex ? L.codex_window[data->weekly_only] : L.pills[data->weekly_only ? 1 : 0]);
         lv_obj_clear_flag(lbl_session_reset, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(lbl_session_pct_sym, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(lbl_spending_desc,   LV_OBJ_FLAG_HIDDEN);
@@ -1107,19 +1203,13 @@ void ui_update(const UsageData* data) {
         }
     }
 
-    char buf[96];   // UTF-8 Cyrillic: two bytes a letter
-
     if (data->enterprise) {
         lv_label_set_text_fmt(lbl_session_pct, "%d", s_pct);
         lv_obj_align_to(lbl_session_pct_sym, lbl_session_pct,
                         LV_ALIGN_OUT_RIGHT_TOP, 4, 12);
     } else {
         lv_label_set_text_fmt(lbl_session_pct, "%d%%", s_pct);
-        format_reset_time(data->session_reset_mins, buf, sizeof(buf), data->weekly_only ? "---" : S->not_started);
-        char suffix[40];
-        reset_clock_suffix(data->session_reset_mins, data->clock_epoch, data->clock_fmt, data->weekly_only, suffix, sizeof(suffix));
-        fit_reset_line(buf, sizeof(buf), suffix, L.reset_font, L.card[0].w - 2 * L.pad_x);
-        lv_label_set_text(lbl_session_reset, buf);
+        draw_session_reset(data);
     }
 
     lv_bar_set_value(bar_session, s_pct, LV_ANIM_ON);
@@ -1133,33 +1223,14 @@ void ui_update(const UsageData* data) {
         lv_obj_set_style_text_font(lbl_weekly_reset, L.period_font, 0);
         apply_period_colors(data);
     } else if (resets_card) {
+        lv_obj_add_flag(lbl_weekly_scoped, LV_OBJ_FLAG_HIDDEN);
         draw_resets_card(data);
     } else {
         int w_pct = (int)(data->weekly_pct + 0.5f);
         lv_label_set_text(lbl_weekly_label, L.pills[1]);
         lv_label_set_text_fmt(lbl_weekly_pct, "%d%%", w_pct);
         lv_bar_set_value(bar_weekly, w_pct, LV_ANIM_ON);
-        format_reset_time(data->weekly_reset_mins, buf, sizeof(buf), "---");
-        // The model-scoped limit takes the right end of the reset line when
-        // both fit; the wall-clock time only joins them when it fits too.
-        int room = L.card[1].w - 2 * L.pad_x;
-        lv_obj_add_flag(lbl_weekly_scoped, LV_OBJ_FLAG_HIDDEN);
-        if (!data->codex && data->scoped_pct >= 0 && data->scoped_name[0]) {
-            char scoped[32];
-            snprintf(scoped, sizeof(scoped), "%s %d%%", data->scoped_name, data->scoped_pct);
-            const int sw = layout_text_width(L.reset_font, scoped) + 16;
-            if (layout_text_width(L.reset_font, buf) + sw <= room) {
-                lv_label_set_text(lbl_weekly_scoped, scoped);
-                lv_obj_set_style_text_color(lbl_weekly_scoped, pct_color((float)data->scoped_pct), 0);
-                lv_obj_clear_flag(lbl_weekly_scoped, LV_OBJ_FLAG_HIDDEN);
-                room -= sw;
-            }
-        }
-        char suffix[40];
-        reset_clock_suffix(data->weekly_reset_mins, data->clock_epoch, data->clock_fmt, true, suffix, sizeof(suffix));
-        fit_reset_line(buf, sizeof(buf), suffix, L.reset_font, room);
-        lv_obj_set_style_text_font(lbl_weekly_reset, L.reset_font, 0);
-        lv_label_set_text(lbl_weekly_reset, buf);
+        draw_weekly_reset(data);
     }
     if (!resets_card) hide_resets_card();
     apply_bar_colors(data);
@@ -1204,6 +1275,9 @@ void ui_tick_anim(void) {
     const bool still = minimal_mode();   // minimal: nothing moves but the numbers
 
     uint32_t now = lv_tick_get();
+    // A moment ends on time even while the line shows something else (an
+    // alert, minimal mode), so the clock wrapping round never revives it.
+    account_moment_on(&account_moments, now);
 
     // Title clock: once the daemon has sent wall-clock time, replace "Usage" with
     // the live time, advanced locally so it ticks every minute between payloads.
@@ -1254,6 +1328,15 @@ void ui_tick_anim(void) {
         anim_msg_idx = (anim_msg_idx + 1) % ANIM_MSG_COUNT;
         anim_verb_idx = fitting_verb((anim_verb_idx + 1) % ANIM_MSG_COUNT);
         anim_msg_start = now;
+        // A reminder of whose numbers these are, in a verb's place, at the
+        // pace the verbs already keep (liveliness). Only verbs the line
+        // shows count. The next verb waits for the moment to end, so the
+        // one picked now doesn't flash in for the rest of its slot.
+        const bool shows = account_can_show() && now - connected_at_ms >= CONNECTED_SHOW_MS;
+        if (account_verb_turn(&account_moments, now, shows)) {
+            account_rev++;
+            anim_msg_start = account_verb_start(now, tune.verb_ms);
+        }
     }
 
     // Claude is resting: nothing to animate, the line holds "<glyph> Resting…".
@@ -1271,12 +1354,15 @@ void ui_tick_anim(void) {
 
     // Status text by priority. Whimsical messages only when connected & settled.
     const char* text;
+    const bool named = account_can_show() && account_moment_on(&account_moments, now);
     if (!s_ble_connected) {
         text = S->st_waiting;           // advertising / waiting for a host connection
     } else if (view_state == 1) {      // stale — alternate so it reads as alive AND not live
         // A mono panel doesn't dim stale meters, so the word is the only cue: hold it.
         text = (board_caps().mono_panel || (anim_msg_idx & 1)) ? stale_text() : S->st_listening;
-    } else if (now - connected_at_ms < 5000) {
+    } else if (named) {
+        text = account_name;
+    } else if (now - connected_at_ms < CONNECTED_SHOW_MS) {
         text = S->st_connected;
     } else if (resting) {
         text = S->st_resting;
@@ -1285,14 +1371,21 @@ void ui_tick_anim(void) {
     }
 
     if (!tune.spinner || resting) {
-        if (text == frozen_shown) return;
+        if (text == frozen_shown && !(named && account_drawn_rev != account_rev)) return;
         frozen_shown = text;
     }
+    if (named) account_drawn_rev = account_rev;
 
-    // All states share the whimsical style: "<glyph> <Title-case word>…"
+    // All states share the whimsical style: "<glyph> <Title-case word>…";
+    // an account's name is shown as it is (account_line).
+    if (named) {
+        static char line[48];
+        snprintf(line, sizeof(line), "%s %s", spinner_frames[anim_spinner_idx], account_text);
+        lv_label_set_text(lbl_anim, line);
+        return;
+    }
     static char buf[80];
-    snprintf(buf, sizeof(buf), "%s %s\xE2\x80\xA6",
-             spinner_frames[anim_spinner_idx], text);
+    snprintf(buf, sizeof(buf), "%s %s\xE2\x80\xA6", spinner_frames[anim_spinner_idx], text);
     lv_label_set_text(lbl_anim, buf);
 }
 

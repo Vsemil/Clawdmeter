@@ -15,8 +15,8 @@ use std::time::Duration;
 use clawdmeter_core::autostart::{self, LaunchMode};
 use clawdmeter_core::buttons::{KeyChord, LabelStyle, MediaKey, Unmappable, MOD_ALT, MOD_CTRL, MOD_GUI, MOD_SHIFT};
 use clawdmeter_core::config::{
-    parse_rgb, AlertOn, AttentionAnim, Button, ButtonAction, ClockMode, ColorToken, ConfigFile, DeviceTheme, Lang,
-    Palette, LIVELINESS_MAX,
+    parse_rgb, AlertOn, AttentionAnim, Button, ButtonAction, ClockMode, ColorToken, ConfigFile, DeviceTheme,
+    DisplaySleep, Lang, Palette, QuietHours, ResetTime, ScreensaverAfter, TimeOfDay, LIVELINESS_MAX,
 };
 use clawdmeter_core::launch::Unstable;
 use clawdmeter_core::platform::{Appearance, AppearanceWatch};
@@ -32,7 +32,7 @@ use super::theme::{Theme, FONT_DISPLAY, FONT_MONO, R_ITEM, R_M, R_S};
 use super::update::UpdateView;
 use super::widgets::{
     button, caption, card, checkbox, field, field_stacked, heading, icon, notice, para, pill, segmented,
-    stepped_slider, subheading, toggle, update_pill, ButtonKind, Tone,
+    stepped_slider, subheading, toggle, update_pill, ButtonKind, Dots, Tone,
 };
 use super::{command, live_status, not_running_text, run_blocking, Navigate, REFRESH};
 use crate::boards::{self, BoardInfo};
@@ -125,6 +125,12 @@ pub struct SettingsView {
     hex_focus: FocusHandle,
     hex_draft: String,
     hex_focused: bool,
+    /// The quiet hours' four number fields, by [`TimeField::index`].
+    time_focus: [FocusHandle; 4],
+    /// The digits typed into the focused one.
+    time_draft: String,
+    /// Which one is focused, as of the last render.
+    time_focused: Option<TimeField>,
     /// The Device page's button whose editor is open under its keycap.
     button_open: Option<Button>,
     /// Its shortcut recorder: the button listening for a key, the focus it
@@ -145,6 +151,8 @@ pub struct SettingsView {
     /// The Update page's view: a newer app release shows as a pill beside
     /// the Settings heading.
     update: Option<Entity<UpdateView>>,
+    /// The dots after the Device page's "Searching".
+    dots: Entity<Dots>,
 }
 
 impl EventEmitter<Navigate> for SettingsView {}
@@ -201,6 +209,9 @@ impl SettingsView {
             hex_focus: cx.focus_handle(),
             hex_draft: String::new(),
             hex_focused: false,
+            time_focus: std::array::from_fn(|_| cx.focus_handle()),
+            time_draft: String::new(),
+            time_focused: None,
             button_open: None,
             recording: None,
             record_focus: cx.focus_handle(),
@@ -212,6 +223,7 @@ impl SettingsView {
             follow_os: false,
             ticks: 0,
             update: None,
+            dots: cx.new(Dots::new),
         };
         v.reload();
         v.show(page, false, cx);
@@ -569,22 +581,34 @@ impl SettingsView {
     fn device_pane(&mut self, t: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         let snap = self.snap.clone();
         let rec = ipc::load_firmware_record(&self.paths);
-        let env = self.device.info.as_ref().map(|i| i.env.clone()).or_else(|| rec.as_ref().map(|r| r.env.clone()));
+        // What the board says right now: over USB, else over Bluetooth (its
+        // INFO characteristic); else the last record.
+        let live = snap.as_ref().filter(|s| s.link == "connected" && s.device_env.is_some());
+        let env = self
+            .device
+            .info
+            .as_ref()
+            .map(|i| i.env.clone())
+            .or_else(|| live.and_then(|s| s.device_env.clone()))
+            .or_else(|| rec.as_ref().map(|r| r.env.clone()));
         let ver = self
             .device
             .info
             .as_ref()
             .map(|i| i.ver.clone())
+            .or_else(|| live.and_then(|s| s.device_ver.clone()))
             .or_else(|| rec.as_ref().map(|r| r.ver.clone()))
             .or_else(|| snap.as_ref().and_then(|s| s.device_firmware.clone()));
+        let over_bluetooth = live.is_some_and(|s| s.device_ota == Some(true));
         let board = env.as_deref().and_then(boards::board);
         let name: SharedString = match (board, &env) {
             (Some(b), _) => b.name.into(),
             (None, Some(e)) => e.clone().into(),
             (None, None) => tr("Board not identified").into(),
         };
-        // Without a live USB answer, the identity is what was last seen.
-        let cached = self.device.info.is_none() && env.is_some();
+        // Without a live answer (USB or Bluetooth), the identity is what was
+        // last seen.
+        let cached = self.device.info.is_none() && live.is_none() && env.is_some();
         let detail: Option<SharedString> = match (board, cached) {
             (Some(b), true) => Some(trf("{} · last detected", &[&b.product]).into()),
             (Some(b), false) => Some(b.product.into()),
@@ -592,15 +616,18 @@ impl SettingsView {
             (None, false) => None,
         };
         let update = snap.as_ref().and_then(|s| s.update_available().map(str::to_owned));
-        let (link_tone, link): (Tone, SharedString) = match snap.as_ref() {
-            None => (Tone::Plain, tr("Clawdmeter isn't running").into()),
+        // Looking for the board: tr("Searching") counts up its dots, as on the
+        // Overview.
+        let (link_tone, link, searching): (Tone, SharedString, bool) = match snap.as_ref() {
+            None => (Tone::Plain, tr("Clawdmeter isn't running").into(), false),
             Some(s) => match s.link.as_str() {
-                "connected" => (Tone::Ok, tr("Bluetooth connected").into()),
-                "no_adapter" => (Tone::Bad, tr("Bluetooth unavailable").into()),
-                "connecting" => (Tone::Accent, tr("Connecting…").into()),
-                _ => (Tone::Plain, tr("Looking for Clawdmeter").into()),
+                "connected" => (Tone::Ok, tr("Bluetooth connected").into(), false),
+                "no_adapter" => (Tone::Bad, tr("Bluetooth unavailable").into(), false),
+                "connecting" => (Tone::Accent, tr("Connecting…").into(), false),
+                _ => (Tone::Plain, tr("Searching").into(), true),
             },
         };
+        let link = div().flex().child(link).when(searching, |d| d.child(self.dots.clone()));
         let usb: SharedString = match (&self.device.port, self.device.probing) {
             (_, true) => tr("Checking USB…").into(),
             (Some(p), _) => trf("USB: {}", &[p]).into(),
@@ -637,7 +664,14 @@ impl SettingsView {
                         .child(div().font_family(FONT_DISPLAY).text_size(px(20.)).child(name))
                         .when_some(detail, |d, x| d.child(div().text_size(px(12.5)).text_color(t.mute).child(x))),
                 )
-                .child(div().flex().flex_wrap().gap(px(6.)).child(pill(t, link, link_tone)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(pill(t, link, link_tone))
+                        .when(over_bluetooth, |d| d.child(pill(t, tr("Updates over Bluetooth"), Tone::Plain))),
+                )
                 .child(div().text_size(px(13.)).text_color(t.dim).child(firmware))
                 .child(div().text_size(px(13.)).text_color(t.mute).child(usb))
                 .child(div().flex().pt(px(4.)).child(button(
@@ -656,6 +690,25 @@ impl SettingsView {
             .child(heading(t, tr("Device")))
             .child(div().pt(px(8.)).pb(px(10.)).child(card));
 
+        let me = cx.entity().downgrade();
+        pane = pane.child(field(
+            t,
+            tr("Language"),
+            tr("The app and device share a language. Changing it restarts the device."),
+            segmented(
+                t,
+                "device-lang",
+                &Lang::ALL.map(|l| (l, l.label())),
+                &self.settings.lang,
+                true,
+                move |l, _, cx| {
+                    let _ = me.update(cx, |v, cx| {
+                        v.save(|s, _| s.lang = l);
+                        cx.notify();
+                    });
+                },
+            ),
+        ));
         let me = cx.entity().downgrade();
         pane = pane.child(field(
             t,
@@ -693,6 +746,76 @@ impl SettingsView {
                 });
             }),
         ));
+        let me = cx.entity().downgrade();
+        pane = pane.child(field(
+            t,
+            tr("Reset time"),
+            reset_preview(self.settings.reset_time),
+            segmented(
+                t,
+                "reset-time",
+                &ResetTime::ALL.map(|r| (r, reset_time_label(r))),
+                &self.settings.reset_time,
+                true,
+                move |r, _, cx| {
+                    let _ = me.update(cx, |v, cx| {
+                        v.save(|s, _| s.reset_time = r);
+                        cx.notify();
+                    });
+                },
+            ),
+        ));
+        let pace = self.settings.pace_marker;
+        let me = cx.entity().downgrade();
+        pane = pane.child(field(
+            t,
+            tr("Pace marker"),
+            tr("Marks how far into the session and the week you are. Bars turn amber when usage is ahead of it."),
+            toggle(t, "pace-marker", pace, true, move |_, _, cx| {
+                let _ = me.update(cx, |v, cx| {
+                    v.save(|s, _| s.pace_marker = !pace);
+                    cx.notify();
+                });
+            }),
+        ));
+        let me = cx.entity().downgrade();
+        pane = pane.child(field_stacked(
+            t,
+            tr("Display sleep"),
+            display_sleep_help(self.settings.display_sleep),
+            segmented(
+                t,
+                "display-sleep",
+                &DisplaySleep::ALL.map(|d| (d, display_sleep_label(d))),
+                &self.settings.display_sleep,
+                true,
+                move |d, _, cx| {
+                    let _ = me.update(cx, |v, cx| {
+                        v.save(|s, _| s.display_sleep = d);
+                        cx.notify();
+                    });
+                },
+            ),
+        ));
+        if self.settings.display_sleep == DisplaySleep::QuietHours {
+            pane = pane
+                .child(field(
+                    t,
+                    tr("Quiet from"),
+                    tr("Turns off the screen and silences alerts every day."),
+                    self.time_field(t, QuietEnd::From, cx),
+                ))
+                .child(field(
+                    t,
+                    tr("Quiet until"),
+                    if self.settings.quiet_hours.from == self.settings.quiet_hours.to {
+                        tr("The schedule is off because both times are the same.")
+                    } else {
+                        tr("The screen and sound return at this time.")
+                    },
+                    self.time_field(t, QuietEnd::To, cx),
+                ));
+        }
         let me = cx.entity().downgrade();
         let level = self.settings.liveliness;
         pane = pane.child(field_stacked(
@@ -750,31 +873,31 @@ impl SettingsView {
         let me = cx.entity().downgrade();
         pane = pane.child(field(
             t,
-            tr("Language"),
-            tr("The device's interface language. It restarts once to lay out the new words."),
+            tr("Screensaver"),
+            tr("Show Clawd instead of the meters while the screen is on."),
             segmented(
                 t,
-                "device-lang",
-                &Lang::ALL.map(|l| (l, l.label())),
-                &self.settings.lang,
+                "screensaver",
+                &ScreensaverAfter::ALL.map(|a| (a, screensaver_label(a))),
+                &self.settings.screensaver,
                 true,
-                move |l, _, cx| {
+                move |a, _, cx| {
                     let _ = me.update(cx, |v, cx| {
-                        v.save(|s, _| s.lang = l);
+                        v.save(|s, _| s.screensaver = a);
                         cx.notify();
                     });
                 },
             ),
         ));
-        let pace = self.settings.pace_marker;
         let me = cx.entity().downgrade();
+        let tap = self.settings.tap_face;
         pane = pane.child(field(
             t,
-            tr("Pace marker"),
-            tr("Marks how far into the session and the week you are. Bars turn amber when usage is ahead of it."),
-            toggle(t, "pace-marker", pace, true, move |_, _, cx| {
+            tr("Face on tap"),
+            tr("Tap the meters to see Clawd. Swipe vertically to adjust the volume."),
+            toggle(t, "tap-face", tap, true, move |_, _, cx| {
                 let _ = me.update(cx, |v, cx| {
-                    v.save(|s, _| s.pace_marker = !pace);
+                    v.save(|s, _| s.tap_face = !tap);
                     cx.notify();
                 });
             }),
@@ -1084,6 +1207,137 @@ impl SettingsView {
             .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| v.hex_key(ev, window, cx)))
     }
 
+    /// One end of the quiet hours: its hour and its minute, a number field
+    /// each.
+    fn time_field(&self, t: &Theme, end: QuietEnd, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(self.number_field(t, TimeField { end, part: TimePart::Hour }, cx))
+            .child(div().text_size(px(13.)).text_color(t.dim).child(":"))
+            .child(self.number_field(t, TimeField { end, part: TimePart::Minute }, cx))
+    }
+
+    /// The hour or the minute of a time: two typed digits, saved once they
+    /// make one, beside arrows that step it (as the Up and Down keys do).
+    fn number_field(&self, t: &Theme, field: TimeField, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.time_focused == Some(field);
+        // Focused, it shows the digits being typed, or its number until
+        // there are some (after a click, or a step).
+        let text = if focused && !self.time_draft.is_empty() {
+            self.time_draft.clone()
+        } else {
+            format!("{:02}", field.get(self.settings.quiet_hours))
+        };
+        let color = if focused { t.text } else { t.dim };
+        let hover = t.hover;
+        let arrow = |up: bool| {
+            let id = format!("{}-{}", field.id(), if up { "up" } else { "down" });
+            let selector = id.clone();
+            div()
+                .id(SharedString::from(id))
+                .debug_selector(move || selector)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(16.))
+                .h(px(14.))
+                .rounded(px(R_S))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .child(icon(if up { "chevron-up" } else { "chevron-down" }, 12., t.dim))
+                .on_click(cx.listener(move |v, _, _, cx| v.step_time(field, up, cx)))
+        };
+        let input = div()
+            .id(field.id())
+            .debug_selector(move || field.id().to_owned())
+            .track_focus(&self.time_focus[field.index()])
+            .flex()
+            .items_center()
+            .w(px(38.))
+            .h(px(28.))
+            .px(px(8.))
+            .rounded(px(R_ITEM))
+            .bg(t.surface)
+            .border_1()
+            .border_color(if focused { t.focus } else { t.line })
+            .cursor_text()
+            .font_family(FONT_MONO)
+            .text_size(px(13.))
+            .text_color(color)
+            .child(text)
+            .when(focused, |d| d.child(div().w(px(1.)).h(px(15.)).bg(t.text)))
+            .on_click(cx.listener(move |v, _, window, cx| {
+                v.time_draft.clear();
+                window.focus(&v.time_focus[field.index()]);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(move |v, ev: &KeyDownEvent, window, cx| v.time_key(field, ev, window, cx)));
+        div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .child(input)
+            .child(div().flex().flex_col().child(arrow(true)).child(arrow(false)))
+    }
+
+    fn step_time(&mut self, field: TimeField, up: bool, cx: &mut Context<Self>) {
+        self.time_draft.clear();
+        self.save(|s, _| s.quiet_hours = field.stepped(s.quiet_hours, up));
+        cx.notify();
+    }
+
+    /// Save the digits typed into `field`, if they make an hour or a minute.
+    fn commit_time(&mut self, field: TimeField) {
+        let typed = self.time_draft.parse().ok().and_then(|value| field.set(self.settings.quiet_hours, value));
+        if let Some(quiet) = typed.filter(|quiet| *quiet != self.settings.quiet_hours) {
+            self.save(|s, _| s.quiet_hours = quiet);
+        }
+    }
+
+    /// A key in a number field: digits (two are saved at once), Backspace,
+    /// Up and Down to step it, Enter or Tab to leave with what is typed, and
+    /// Escape to leave without it.
+    fn time_key(&mut self, field: TimeField, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let k = &ev.keystroke;
+        let shortcut = k.modifiers.control || k.modifiers.platform || k.modifiers.alt;
+        match k.key.as_str() {
+            "backspace" => {
+                self.time_draft.pop();
+            }
+            "enter" | "tab" => {
+                self.commit_time(field);
+                self.time_draft.clear();
+                window.blur();
+            }
+            "escape" => {
+                self.time_draft.clear();
+                window.blur();
+            }
+            "up" => self.step_time(field, true, cx),
+            "down" => self.step_time(field, false, cx),
+            _ if shortcut => {}
+            key => {
+                let typed = k.key_char.as_deref().unwrap_or(key);
+                let mut chars = typed.chars();
+                if let (Some(c), None) = (chars.next(), chars.next()) {
+                    if c.is_ascii_digit() {
+                        if self.time_draft.len() >= 2 {
+                            self.time_draft.clear(); // a new number after a full one
+                        }
+                        self.time_draft.push(c);
+                    }
+                }
+            }
+        }
+        if self.time_draft.len() == 2 {
+            self.commit_time(field);
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     /// A key in the hex field: hex digits, Backspace, Escape (leave), Enter
     /// (leave), and paste.
     fn hex_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1175,7 +1429,11 @@ impl SettingsView {
         let listening = self.recording == Some(b);
         let (glyph, label, hint) = match listening {
             true => ("keyboard", tr("Press keys…").to_owned(), tr("Recording a shortcut")),
-            false => (action_icon(action), action_label(action, LabelStyle::current()), action_hint(b, action)),
+            false => (
+                action_icon(action),
+                action_label(action, LabelStyle::current()),
+                action_hint(b, action, self.settings.accounts().nth(1).is_some()),
+            ),
         };
         let label_color = match (listening, action) {
             (true, _) => t.focus,
@@ -1265,8 +1523,14 @@ impl SettingsView {
         for (i, m) in MediaKey::ALL.into_iter().enumerate() {
             media = media.child(choice(format!("{id}-media-{i}"), ButtonAction::Media(m), tr(m.label()).into()));
         }
+        // With one account there's no other to show: offered once a second
+        // is listed, or while it's what the button does.
+        let next_account = self.settings.accounts().nth(1).is_some() || action == ButtonAction::NextAccount;
         let other = chips()
             .child(choice(format!("{id}-brightness"), ButtonAction::Brightness, tr("Brightness").into()))
+            .when(next_account, |d| {
+                d.child(choice(format!("{id}-next-account"), ButtonAction::NextAccount, tr("Next account").into()))
+            })
             .child(choice(format!("{id}-nothing"), ButtonAction::None, tr("Nothing").into()));
         div()
             .w_full()
@@ -2185,6 +2449,7 @@ fn with_alpha(c: gpui::Rgba, a: f32) -> gpui::Hsla {
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.hex_focused = self.hex_focus.is_focused(window);
+        self.time_focused = TimeField::ALL.into_iter().find(|f| self.time_focus[f.index()].is_focused(window));
         // The recorder stops when it loses focus (e.g. the hex field takes it).
         let record_focused = self.record_focus.is_focused(window);
         if self.recording.is_some() && self.record_focused && !record_focused {
@@ -2210,6 +2475,7 @@ fn action_label(action: ButtonAction, style: LabelStyle) -> String {
         ButtonAction::Media(m) => tr(m.label()).to_owned(),
         ButtonAction::None => tr("Nothing").to_owned(),
         ButtonAction::Brightness => tr("Brightness").to_owned(),
+        ButtonAction::NextAccount => tr("Next account").to_owned(),
         _ => action.label(style),
     }
 }
@@ -2223,6 +2489,7 @@ fn action_icon(a: ButtonAction) -> &'static str {
         ButtonAction::Enter => "corner-down-left",
         ButtonAction::ShiftTab | ButtonAction::Escape | ButtonAction::Chord(_) => "keyboard",
         ButtonAction::Brightness => "sun",
+        ButtonAction::NextAccount => "users",
         ButtonAction::Media(MediaKey::PlayPause) => "play",
         ButtonAction::Media(MediaKey::Previous) => "skip-back",
         ButtonAction::Media(MediaKey::Next) => "skip-forward",
@@ -2232,14 +2499,17 @@ fn action_icon(a: ButtonAction) -> &'static str {
     }
 }
 
-/// The line under a keycap's action.
-fn action_hint(b: Button, a: ButtonAction) -> &'static str {
+/// The line under a keycap's action. `several`: two or more accounts are
+/// listed, so Next account has another to show.
+fn action_hint(b: Button, a: ButtonAction, several: bool) -> &'static str {
     match a {
         ButtonAction::None => tr("Unassigned"),
         ButtonAction::Space if b.can_hold() => tr("Push to talk"),
         ButtonAction::ShiftTab => tr("Claude Code mode"),
         ButtonAction::Space | ButtonAction::Tab | ButtonAction::Enter | ButtonAction::Escape => tr("Key"),
         ButtonAction::Brightness => tr("Cycles the brightness"),
+        ButtonAction::NextAccount if several => tr("Shows the next account"),
+        ButtonAction::NextAccount => tr("Needs two accounts"),
         ButtonAction::Media(_) => tr("Media key"),
         ButtonAction::Chord(c) if c.hold && b.can_hold() => tr("Shortcut, held"),
         ButtonAction::Chord(_) => tr("Shortcut"),
@@ -2508,6 +2778,138 @@ fn liveliness_info(level: u8) -> &'static str {
     }
 }
 
+fn screensaver_label(a: ScreensaverAfter) -> &'static str {
+    match a {
+        ScreensaverAfter::Off => tr("Off"),
+        ScreensaverAfter::Min2 => tr("2m"),
+        ScreensaverAfter::Min5 => tr("5m"),
+        ScreensaverAfter::Min10 => tr("10m"),
+        ScreensaverAfter::Min30 => tr("30m"),
+    }
+}
+
+fn reset_time_label(r: ResetTime) -> &'static str {
+    match r {
+        ResetTime::Countdown => tr("Countdown"),
+        // Not "Clock": that's the title clock's setting just above, which
+        // this doesn't need.
+        ResetTime::Time => tr("Time"),
+        ResetTime::Both => tr("Both"),
+    }
+}
+
+fn reset_preview(mode: ResetTime) -> &'static str {
+    match mode {
+        ResetTime::Countdown => tr("Time left until reset, e.g. 4h 16m."),
+        ResetTime::Time => tr("Local reset time, e.g. Thu 16:40."),
+        ResetTime::Both => tr("4h 16m (16:40). Narrow screens use the shorter format."),
+    }
+}
+
+fn display_sleep_help(mode: DisplaySleep) -> &'static str {
+    match mode {
+        DisplaySleep::Idle => {
+            tr("After five minutes of rest, even on USB. A touch, an alert or new activity wakes the screen.")
+        }
+        DisplaySleep::QuietHours => tr("Use this computer's local time. A touch lights the screen for 30 seconds."),
+        DisplaySleep::WithComputer => tr("Sleeps after two minutes without Bluetooth. Reconnecting wakes the screen."),
+        DisplaySleep::Off => tr("Stays on while plugged in. On battery, the screen sleeps after 30 minutes."),
+    }
+}
+
+fn display_sleep_label(d: DisplaySleep) -> &'static str {
+    match d {
+        DisplaySleep::Idle => tr("After 5 min"),
+        DisplaySleep::Off => tr("Off"),
+        DisplaySleep::QuietHours => tr("Quiet hours"),
+        DisplaySleep::WithComputer => tr("With computer"),
+    }
+}
+
+/// How far an arrow moves the minute of a time; the hour moves by one.
+const MINUTE_STEP: u16 = 5;
+
+/// One end of the quiet hours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuietEnd {
+    From,
+    To,
+}
+
+/// One number of a time of day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimePart {
+    Hour,
+    Minute,
+}
+
+/// One of the Device page's number fields for the quiet hours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TimeField {
+    end: QuietEnd,
+    part: TimePart,
+}
+
+impl TimeField {
+    const ALL: [TimeField; 4] = [
+        TimeField { end: QuietEnd::From, part: TimePart::Hour },
+        TimeField { end: QuietEnd::From, part: TimePart::Minute },
+        TimeField { end: QuietEnd::To, part: TimePart::Hour },
+        TimeField { end: QuietEnd::To, part: TimePart::Minute },
+    ];
+
+    /// Its place in [`TimeField::ALL`].
+    fn index(self) -> usize {
+        self.end as usize * 2 + self.part as usize
+    }
+
+    fn id(self) -> &'static str {
+        match (self.end, self.part) {
+            (QuietEnd::From, TimePart::Hour) => "quiet-from-hour",
+            (QuietEnd::From, TimePart::Minute) => "quiet-from-minute",
+            (QuietEnd::To, TimePart::Hour) => "quiet-to-hour",
+            (QuietEnd::To, TimePart::Minute) => "quiet-to-minute",
+        }
+    }
+
+    /// Its number in `quiet`.
+    fn get(self, quiet: QuietHours) -> u16 {
+        let at = match self.end {
+            QuietEnd::From => quiet.from,
+            QuietEnd::To => quiet.to,
+        };
+        match self.part {
+            TimePart::Hour => at.hour(),
+            TimePart::Minute => at.minute(),
+        }
+    }
+
+    /// `quiet` with its number set to `value`; `None` when that is no hour
+    /// or no minute.
+    fn set(self, mut quiet: QuietHours, value: u16) -> Option<QuietHours> {
+        let at = match self.end {
+            QuietEnd::From => &mut quiet.from,
+            QuietEnd::To => &mut quiet.to,
+        };
+        *at = match self.part {
+            TimePart::Hour => TimeOfDay::new(value, at.minute())?,
+            TimePart::Minute => TimeOfDay::new(at.hour(), value)?,
+        };
+        Some(quiet)
+    }
+
+    /// `quiet` with its number a step up or down, round the end of its
+    /// range: 23 to 0 and back, 55 to 0 and back.
+    fn stepped(self, quiet: QuietHours, up: bool) -> QuietHours {
+        let (range, step) = match self.part {
+            TimePart::Hour => (24, 1),
+            TimePart::Minute => (60, MINUTE_STEP),
+        };
+        let value = (self.get(quiet) + if up { step } else { range - step }) % range;
+        self.set(quiet, value).unwrap_or(quiet)
+    }
+}
+
 fn attention_anim_label(a: AttentionAnim) -> &'static str {
     match a {
         AttentionAnim::Min2 => tr("2m"),
@@ -2540,6 +2942,33 @@ mod tests {
         cx.run_until_parked();
     }
 
+    // "Next account" needs another account to show: it's offered with two
+    // or more (a Codex home counts), or while it's what the button does.
+    #[gpui::test]
+    fn next_account_is_offered_with_two_accounts(cx: &mut TestAppContext) {
+        let paths = home("next");
+        let root = std::env::temp_dir().join(format!("cm-settings-next-{}", std::process::id()));
+        let (one, two) = (root.join("acct"), root.join("work"));
+        std::fs::create_dir_all(&two).unwrap();
+        let single = format!("config_dirs = {}\ncodex_dirs =\n", one.display());
+        let both = format!("config_dirs = {}, {}\ncodex_dirs =\n", one.display(), two.display());
+        let left = format!("{single}button_pwr = next-account\n");
+        for (config, offered) in [(single, false), (left, true), (both, true)] {
+            std::fs::write(&paths.config_file, &config).unwrap();
+            let p = paths.clone();
+            let (_, cx) = cx.add_window_view(move |_, cx| SettingsView::with_usb(p, Page::Device, false, cx));
+            cx.simulate_resize(gpui::size(px(2400.), px(2400.)));
+            click(cx, "button-pwr");
+            assert_eq!(cx.debug_bounds("button-pwr-next-account").is_some(), offered, "{config}");
+            if offered {
+                click(cx, "button-pwr-next-account");
+                assert!(std::fs::read_to_string(&paths.config_file).unwrap().contains("button_pwr = next-account"));
+            }
+        }
+        assert_eq!(action_hint(Button::Pwr, ButtonAction::NextAccount, true), "Shows the next account");
+        assert_eq!(action_hint(Button::Pwr, ButtonAction::NextAccount, false), "Needs two accounts");
+    }
+
     #[gpui::test]
     fn toggles_and_choices_write_the_config(cx: &mut TestAppContext) {
         let paths = home("cfg");
@@ -2548,7 +2977,7 @@ mod tests {
         // Big enough for the whole Device page, Custom's editor included. On
         // its own (no app column around it) the page doesn't wrap the theme
         // cards, so it's wider than the app's.
-        cx.simulate_resize(gpui::size(px(2400.), px(1600.)));
+        cx.simulate_resize(gpui::size(px(2400.), px(2400.)));
         click(cx, "reset-chime");
         let text = std::fs::read_to_string(&paths.config_file).unwrap();
         assert!(text.starts_with("# mine\n"), "comments kept: {text}");
@@ -2565,6 +2994,10 @@ mod tests {
         assert!(std::fs::read_to_string(&paths.config_file).unwrap().contains("attention_anim = 30s"));
         click(cx, "pace-marker");
         assert!(std::fs::read_to_string(&paths.config_file).unwrap().contains("pace_marker = on"));
+        click(cx, "reset-time-0"); // Countdown
+        assert!(std::fs::read_to_string(&paths.config_file).unwrap().contains("reset_time = countdown"));
+        click(cx, "reset-time-2"); // Both
+        assert!(std::fs::read_to_string(&paths.config_file).unwrap().contains("reset_time = both"));
         // A keycap opens its editor; a choice saves and closes it.
         click(cx, "button-primary");
         click(cx, "button-primary-key-3"); // Enter
@@ -2654,6 +3087,41 @@ mod tests {
         let text = config();
         assert!(text.contains("color_bg = 000000") && !text.contains("21222c"), "{text}");
 
+        click(cx, "screensaver-0"); // Off
+        assert!(config().contains("screensaver = off"));
+        click(cx, "screensaver-4"); // 30 min
+        assert!(config().contains("screensaver = 30m"));
+        click(cx, "tap-face");
+        assert!(config().contains("tap_face = off"));
+        click(cx, "display-sleep-3"); // Off
+        assert!(config().contains("display_sleep = off"));
+        click(cx, "display-sleep-0"); // Five minutes
+        assert!(config().contains("display_sleep = idle"));
+        click(cx, "display-sleep-2"); // With computer
+        assert!(config().contains("display_sleep = computer"));
+        click(cx, "display-sleep-1"); // Quiet hours, which shows their two ends
+        assert!(config().contains("display_sleep = quiet"));
+        click(cx, "quiet-from-hour");
+        cx.simulate_keystrokes("2");
+        assert!(!config().contains("quiet_from"), "one digit waits for a second, or for Enter");
+        cx.simulate_keystrokes("escape");
+        assert!(!config().contains("quiet_from"), "Escape leaves it as it was");
+        click(cx, "quiet-from-hour");
+        cx.simulate_keystrokes("9 enter");
+        assert!(config().contains("quiet_from = 09:00"), "Enter takes a single digit");
+        click(cx, "quiet-from-hour");
+        cx.simulate_keystrokes("2 2 enter");
+        click(cx, "quiet-from-minute");
+        cx.simulate_keystrokes("7 5"); // no minute: not saved
+        cx.simulate_keystrokes("3 0 escape");
+        assert!(config().contains("quiet_from = 22:30"));
+        click(cx, "quiet-to-hour-down"); // 07:00 to 06:00
+        click(cx, "quiet-to-minute-up");
+        assert!(config().contains("quiet_to = 06:05"));
+        click(cx, "quiet-to-minute");
+        cx.simulate_keystrokes("down down up escape"); // 06:00, 06:55, 06:00
+        assert!(config().contains("quiet_to = 06:00"));
+
         view.update(cx, |v, cx| v.show(Page::Settings, false, cx));
         click(cx, "poll-2"); // While working: 5 min
         let text = std::fs::read_to_string(&paths.config_file).unwrap();
@@ -2661,6 +3129,25 @@ mod tests {
         click(cx, "poll-0"); // Automatic removes the key again.
         assert!(!std::fs::read_to_string(&paths.config_file).unwrap().contains("poll_interval"));
         let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
+    #[test]
+    fn time_fields_set_and_step_one_number() {
+        let at = |h, m| TimeOfDay::new(h, m).unwrap();
+        let night = QuietHours::default(); // 23:00 to 07:00
+        let [from_hour, from_minute, to_hour, to_minute] = TimeField::ALL;
+        assert_eq!(TimeField::ALL.map(TimeField::index), [0, 1, 2, 3]);
+        assert_eq!(TimeField::ALL.map(|f| f.get(night)), [23, 0, 7, 0]);
+
+        assert_eq!(from_minute.set(night, 45), Some(QuietHours { from: at(23, 45), ..night }));
+        assert_eq!(to_hour.set(night, 6), Some(QuietHours { to: at(6, 0), ..night }));
+        assert_eq!(from_hour.set(night, 24), None);
+        assert_eq!(to_minute.set(night, 60), None);
+
+        assert_eq!(from_hour.stepped(night, true).from, at(0, 0), "23 goes round to 0");
+        assert_eq!(from_hour.stepped(night, false).from, at(22, 0));
+        assert_eq!(to_minute.stepped(night, false).to, at(7, 55), "0 goes round to 55, the hour stays");
+        assert_eq!(to_minute.stepped(QuietHours { to: at(7, 58), ..night }, true).to, at(7, 3));
     }
 
     #[test]
@@ -2724,7 +3211,7 @@ mod tests {
             ipc::save_firmware_record(&paths, &FirmwareRecord { env: env.into(), ver: "2.3.3".into() }).unwrap();
             let p = paths.clone();
             let (_, cx) = cx.add_window_view(move |_, cx| SettingsView::with_usb(p, Page::Device, false, cx));
-            cx.simulate_resize(gpui::size(px(2400.), px(1600.)));
+            cx.simulate_resize(gpui::size(px(2400.), px(2400.)));
             cx.run_until_parked();
             for (b, shown) in Button::ALL.into_iter().zip(shown) {
                 assert_eq!(cx.debug_bounds(button_id(b)).is_some(), shown, "{env} {b:?}");
@@ -2744,7 +3231,7 @@ mod tests {
         let paths = home("record");
         let p = paths.clone();
         let (view, cx) = cx.add_window_view(move |_, cx| SettingsView::with_usb(p, Page::Device, false, cx));
-        cx.simulate_resize(gpui::size(px(2400.), px(1600.)));
+        cx.simulate_resize(gpui::size(px(2400.), px(2400.)));
         let config = || std::fs::read_to_string(&paths.config_file).unwrap();
         // Which editor is open and which button listens (test frames keep
         // every debug bound ever drawn, so gone elements still have one).

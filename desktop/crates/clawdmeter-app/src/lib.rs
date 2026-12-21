@@ -18,6 +18,7 @@ pub mod errors;
 pub mod hooks;
 pub mod i18n;
 pub mod ipc;
+pub mod keep_awake;
 pub mod logger;
 pub mod mcp;
 pub mod onboarding;

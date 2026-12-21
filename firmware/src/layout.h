@@ -6,7 +6,7 @@
 // alone. No LVGL objects here, only font metrics, so test_layout runs it for
 // every supported panel size on the host.
 //
-// Three tuned designs (large 480x480, compact 368x448, small 240x240) set
+// Four tuned designs (large 480x480, compact 368x448, medium 320x480, small 240x240) set
 // the type and spacing. A panel takes the largest design that fits it, then
 // a few rules adapt it: narrow panels shorten labels and tighten spacing,
 // tall ones share out their spare height, a short one squeezes, a landscape
@@ -26,8 +26,9 @@ struct Layout {
 
     // Header: the corner Clawd's slot on the left, the battery on the
     // right, the clock (or "Usage") between them.
-    bool    small_icons;             // 40 px Clawd slot + 24 px battery (else 80 / 48)
+    bool    small_icons;             // 40 px Clawd slot (else 80)
     int16_t logo_x, logo_y;          // Clawd slot, top-left
+    int16_t batt_w;                  // battery icon size: LAYOUT_BATT_W, _MID or _SMALL
     int16_t batt_x, batt_y;          // battery icon, top-left
     int16_t title_cx;                // title centre x
     // Per clock format, the largest title font that fits between the logo
@@ -43,15 +44,18 @@ struct Layout {
     int16_t bar_y, bar_h;            // bar top, inside the padding
     int16_t reset_y;                 // reset line top, inside the padding
     int16_t pill_pad_x, pill_pad_y;
-    const lv_font_t* pct_font;       // big percentage
+    const lv_font_t* pct_font;       // big percentage: digits, "%", "-", "s" and space only (Styrene 32 has no
+                                     // other glyphs; the "s" is ota_ui's countdown, "24 s")
     const lv_font_t* ent_pct_font;   // spend-capped account's spending number
     const lv_font_t* pill_font;
     const lv_font_t* reset_font;     // "Resets in ..." line
     const lv_font_t* period_font;    // spend-capped period line (reset_font when it fits)
-    bool    reset_short;             // no room for the countdown's wording: S->reset_short
+    bool    reset_short;             // use the compact countdown
     bool    period_short;            // no room for its pace word: "Resets <date>" in the pace colour
     const lv_font_t* pace_font;
     const char* const* pills;        // S->pill or S->pill_short (ui_text.h)
+
+    const char* codex_window[2];     // main meter with its window where space permits
 
     // Codex Resets card, drawn in card[1] (ui.cpp draw_resets_card). A
     // header row pinned to the top like the first card's value row: the
@@ -96,6 +100,7 @@ int16_t layout_lone_card_y(const Layout& L);
 #define LAYOUT_LOGO_W           72   // clawd_still.h CLAWD_STILL_W
 #define LAYOUT_LOGO_W_SMALL     48
 #define LAYOUT_BATT_W           48   // icons.h ICON_BATTERY_W
+#define LAYOUT_BATT_W_MID       36   // icons.h ICON_BATTERY_MID_W
 #define LAYOUT_BATT_W_SMALL     24
 
 // Pixel width of UTF-8 `text` in `font`, as LVGL draws it (kerning included).

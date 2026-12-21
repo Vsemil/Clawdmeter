@@ -10,8 +10,12 @@
 // has_event_seq false, sessions -1, replay false).
 //
 //   s  sr  w  wr  st  c  b  m  x  acct  tp  pd  rd  t  tf  ok   (long-standing)
+//   lt  local wall-clock epoch for the reset lines alone, sent instead of t
+//       while the title clock is off (tf is its hour format); 0 absent
+//   so  wo  minutes the clock moves (daylight saving) before the session and
+//       weekly resets, sent only then; 0 absent
 //   acct "pro" (default), "ent" (s/sr = spend), "week" (no 5-hour limit: s/sr
-//        arrive as 0/-1 for older firmware; w/wr are copied into the session
+//        arrive as 0/-1 for older firmware; w/wr/wo are copied into the session
 //        fields and shown alone in the first card)
 //   a   activity level 0-3 (clamped)          e   latest event, first char used
 //   es  event sequence number (uint32)        n   active sessions (clamped 0..999)
@@ -24,6 +28,14 @@
 //   vo  sound level 0-100 (clamped; the app's quiet hours), -1 absent
 //   nm  today's next meeting "HH:MM title", shown as the title; "" none
 //   pm  pace marker on the usage bars, 1 on / 0 off, -1 absent
+//   rt  the reset lines: 0 countdown, 1 time, 2 both (reset_time.h;
+//       unknown values read as the countdown), -1 absent
+//   ss  screensaver after this many quiet minutes 0-60 (0 = never), -1 absent
+//   pk  face on tap (the peek), 1 on / 0 off, -1 absent
+//   ds  display sleep: 0 off, 1 quiet hours, 2 with the computer, 3 after rest (unknown
+//       values read as off), -1 absent
+//   qs  minutes until the quiet hours next begin, qe until they next end,
+//       each 1-1440; zeroes when either is absent or out of range
 //   k1  PRIMARY button action, k2 SECONDARY, k3 PWR short press
 //       (button_action.h), -1 absent or unknown
 //   th  the palette: TH_COUNT 6-digit hex colours run together (theme_palette.h);

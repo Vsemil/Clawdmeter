@@ -19,6 +19,7 @@ struct UiText {
     // Pairing hint: heading, two steps, and a note line, per board kind /
     // state (ui.cpp apply_pair_text).
     const char* pair_pwr[3];
+    const char* pair_boot[3];
     const char* pair_touch[3];
     const char* pair_cleared[3];
     const char* pair_holding;
@@ -27,6 +28,8 @@ struct UiText {
     // and period, then the Codex main meter. The short set is for panels too narrow for the long one.
     const char* pill[5];
     const char* pill_short[5];
+    const char* codex_window[2];   // five-hour and weekly, when the full label fits
+    const char* account_auto;
 
     // Codex reset credits. Shorter phrases are used on narrow panels.
     const char* resets_title[3];
@@ -35,14 +38,25 @@ struct UiText {
     const char* resets_more;
     const char* resets_chip_widest[5];
 
-    // Reset line: "Resets in" countdown formats (minutes; hours + minutes;
-    // days + hours) and what a missing session reset means.
-    const char* reset_m;
-    const char* reset_hm;
-    const char* reset_dh;
+    // Durations, then the countdown (full and compact) and clock formats.
+    const char* duration[3];
+    const char* countdown[2];
+    const char* reset_at;
+    const char* reset_day;
+    const char* reset_both;
+    const char* reset_both_day;
     const char* not_started;
-    // The same countdown worded shorter, for panels too narrow for it.
-    const char* reset_short[3];    // m, h m, d h
+
+    // Firmware update confirmation, progress and result.
+    const char* update_ask;
+    const char* updating;
+    const char* update_touch;
+    const char* update_button;
+    const char* update_power;
+    const char* update_check;
+    const char* update_restart;
+    const char* update_failed;
+    const char* update_seconds;
 
     // Spend-capped account: caption under the number, pace words, and the
     // period line's "Resets <date>".

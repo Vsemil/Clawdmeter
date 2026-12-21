@@ -1,5 +1,6 @@
 #include "signals.h"
 #include "usage_rate.h"
+#include <string.h>
 
 // Pure: no Arduino. See signals.h.
 
@@ -11,6 +12,13 @@ static int      sessions   = -1;
 static float    last_pct   = -1.0f;   // the last real session %, for the limit thresholds
 static const float LIMIT_STEPS[] = { 80.0f, 95.0f };
 static int      meter_kind = -1;   // usage_meter_kind of the last real sample
+static char     sample_account[sizeof(((UsageData*)0)->account)] = "";  // `an` of the last real sample
+static bool     have_sample_account = false;                            // ... once there's been one
+static char     shown_account[sizeof(((UsageData*)0)->account)] = "";   // `an` of the last payload with one
+static bool     codex_shown = false;
+static float    codex_session = 0;
+static float    codex_week = 0;
+static bool     shown_auto = false;  // its `al`
 
 void signals_clear(void) {
     hooks_seen = false;
@@ -20,6 +28,11 @@ void signals_clear(void) {
     sessions = -1;
     last_pct = -1.0f;
     meter_kind = -1;
+    sample_account[0] = '\0';
+    have_sample_account = false;
+    shown_account[0] = '\0';
+    shown_auto = false;
+    codex_shown = false;
     usage_rate_clear();
 }
 
@@ -49,12 +62,43 @@ SignalsUpdate signals_ingest_at(const UsageData* d, uint32_t now_ms) {
     // rather than read the jump as a reset.
     if (real_sample) {
         const int kind = usage_meter_kind(d);
-        if (meter_kind >= 0 && kind != meter_kind) {
+        // Another account's numbers (`an`, the app picked another one):
+        // not comparable either, so a drop isn't a reset and a jump isn't
+        // a rise. No name counts as a name: the app names accounts only
+        // with two or more, so adding or removing one (and switching on
+        // the way) moves between a name and none. Codex payloads never get
+        // here, so Claude A, Codex, then Claude A again keeps A's history.
+        // An older app never names one: nothing changes for it.
+        if ((meter_kind >= 0 && kind != meter_kind) ||
+            (have_sample_account && strcmp(d->account, sample_account) != 0)) {
             usage_rate_restart();
             last_pct = -1.0f;
             u.meter_kind_changed = true;
         }
         meter_kind = kind;
+        memcpy(sample_account, d->account, sizeof(sample_account));
+        have_sample_account = true;
+    }
+    // The account on the device changed, or how it was picked (`al`: the
+    // most recent one or a chosen one), in any payload naming one,
+    // replays and Codex included: the UI names it for a moment. The first
+    // name since boot is a baseline.
+    if (d->account[0]) {
+        u.account_switched = shown_account[0]
+                          && (strcmp(d->account, shown_account) != 0 || d->account_auto != shown_auto);
+        memcpy(shown_account, d->account, sizeof(shown_account));
+        shown_auto = d->account_auto;
+    }
+    // A provider without hooks can wake the display on new numbers. Keep
+    // this separate from Claude's rate, thresholds, chimes and animations.
+    if (d->ok) {
+        u.display_activity = u.account_switched || d->codex != codex_shown;
+        if (d->codex && (!d->replay || !codex_shown || u.account_switched)) {
+            u.display_activity |= d->session_pct != codex_session || d->weekly_pct != codex_week;
+            codex_session = d->session_pct;
+            codex_week = d->weekly_pct;
+        }
+        codex_shown = d->codex;
     }
     u.session_reset = usage_rate_sample_at(now_ms, d->session_pct, !real_sample);
 

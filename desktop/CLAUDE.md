@@ -17,6 +17,9 @@ Linux build deps: `.github/actions/linux-desktop-deps/action.yml`.
 
 **Tests must never run a real `systemctl`, `launchctl` or `reg`** against the
 developer's machine: use the injectable `autostart::disable_legacy_with`.
+The same goes for the computer's power settings (`powercfg`, `pmset`,
+`systemd-inhibit`, the power-plan and IOKit calls): `keep_awake` tests run
+over the fakes of its `Backend`, `plan::Plan` and `clamshell::Lid` traits.
 GPUI UI tests use `gpui`'s `test-support` (`#[gpui::test]`); flashing hardware
 is faked behind `FlashHardware`.
 
@@ -32,31 +35,57 @@ is faked behind `FlashHardware`.
   their config spelling and `k1`–`k3` codes), `rate`, `engine` (I/O-free state
   machine: `next_write` / `mark_written`), `autostart` (systemd / XDG /
   LaunchAgent / Run key, legacy-daemon detection + `disable_legacy`),
-  `launch`, `platform`.
+  `launch`, `platform`, `keep_awake` (the tray's "Keep awake with the lid
+  closed": `Mode` is the choice, `off`/`1h`/`3h`/`7h`/`claude`/`on`, and
+  `Keeper::run` decides when to hold from what it asks (`Wish`), the
+  clocks and the battery, floor 20 %, resume 25 %; a timer's deadline or
+  30 minutes with no newer `EngineStatus::claude_work_at` ends in
+  `Status::Ended`, for good until the wish changes; a `Backend` per OS does the holding; `plan` is
+  the Windows power-plan edit and `clamshell` the macOS lid flag, both
+  recorded in `<state>/keep-awake-restore.json` before the change and
+  healed on the next start; `heal` is skipped when the first tick holds,
+  because clearing the macOS flag with the lid shut sleeps the Mac; a
+  release that fails is retried on every tick. `Backend::check` answers
+  `Standing`, `Lost` or `Unknown`: only `Lost` releases and re-takes, and
+  a check that failed keeps the hold, for the same reason. A lid action
+  someone else changed is theirs: never written back, shown as the
+  backend's `caveat`. Retry waits run on `Instant`, not the wall clock.
+  A power reading that fails is `None` and goes through `Readings`: the
+  last good one stands in for `PATIENCE` polls, then it counts as on
+  battery with no charge, which pauses).
 - `clawdmeter-ble`: btleplug link. The manager and adapter come from one
-  `Bluetooth` handle per runtime (`bluetooth.rs`), kept for good: on Linux
-  every btleplug `Manager` is a D-Bus connection that is never closed, on
-  macOS every `adapters()` call a CoreBluetooth thread that never exits.
+  `Bluetooth` handle per runtime (`bluetooth.rs`). Sharing avoids leaking
+  D-Bus connections on Linux and restarting CoreBluetooth on each reconnect
+  on macOS.
   On a failed `adapters()` a throwaway connection checks whether a new one
   would fare better; only then, and if a retry on the same connection fails
   too (bluetoothd may just have come back), is the manager replaced and the
   loss counted. An adapter reading off is relisted on Linux/Windows and
-  replaced only by a different one. The watcher reopens on either. A
-  finished BlueZ stream (the watcher's, a dropped link's notifications) is
-  dropped once its connection answers a listing and leaked once it is known
-  dead; while bluetoothd doesn't answer over a live bus it asks again every
-  5 s (`MessageStream::drop` unwraps a `RemoveMatch`, which panics on a dead
-  connection and aborts release builds; upstream fixes in #271). Each
+  replaced only by a different one. The watcher reopens on either. Each
   link's notification forwarder stops when its `DeviceLink` drops (each
   holds a match rule, capped at 512 per connection). Windows clears the
   adapter's peripherals before each attempt; macOS never does (its clear
   cancels every tracked connection). Connects only to OS-known
-  devices (custom service, or HID + exact name); address cache, REQ
-  subscription, zombie-write breaker (a zombie link is disconnected before
-  it's dropped), BlueZ trust, macOS stale-bond unpair via `blueutil`,
-  Windows bonded-address fallback (PnP / `CLAWDMETER_BLE_ADDRESS`).
+  devices (custom service, or HID + exact name), or on macOS and Windows
+  to the bonded board named by the cache; address cache (a failed connect
+  drops it, except on macOS, where only a stale bond does: the app's Forget
+  clears it there), REQ subscription, zombie-write breaker (a zombie link is
+  disconnected before it's dropped), BlueZ trust, macOS stale-bond unpair
+  via `blueutil`, bonded fallbacks (macOS: the cached CoreBluetooth
+  identifier, a pending connect that completes once the board advertises;
+  Windows: PnP / `CLAWDMETER_BLE_ADDRESS`).
+  Each connect reads INFO (`DeviceInfo`: env, version, update slot). `ota`
+  has the update frames, replies and the sender's window (`Sender`);
+  `Updater` (from `DeviceLink::updater`) sends an image over the link, its
+  replies routed from TX by the forwarder; a write without response that
+  stalls with the link up (CoreBluetooth stops signalling it may send) makes
+  it send the rest with response. `--example ota -- <image> [--with-response]`
+  pushes one without the app, for hardware testing. After BEGIN the board answers
+  CONFIRM and waits for a tap or press (`UpdateProgress::Confirming`,
+  status `confirming`, the Flash step says "Allow the update on the board").
 - `clawdmeter-flash`: downloads the release `manifest.json`, matches boards by
-  chip + flash size, writes with espflash.
+  chip + flash size, writes with espflash. `device::app_image` cuts the app
+  partition out of a merged image (what a Bluetooth update sends).
 - `clawdmeter-app`: the `clawdmeter` binary. Tray (`tray/`, ksni on Linux;
   on macOS the menu is one AppKit panel, `tray/mac_menu.rs`, put into
   muda's NSMenu: the device's home screen, a reload button in its corner,
@@ -84,15 +113,57 @@ is faked behind `FlashHardware`.
   `Settings::accounts`, title "Show on device: <choice>") is on every
   platform with two or more accounts (`MenuShape::device_accounts` on
   Linux/Windows); a pick saves `device_account` through `write_settings`,
-  like the chime.
+  like the chime. "Keep awake with the lid closed" (id `keep-awake`) is a
+  native submenu built the same way on every platform (on macOS the second
+  native part, after that one): one check item per `keep_awake::Mode`,
+  ids `keep-awake-<config value>`. A pick saves `keep_awake`, and for a
+  timed choice `keep_awake_until`, the same way. Its title is the choice
+  plus `Status::note` and `Left::note` ("…: For 3 hours (paused, battery
+  at 18%, 2 h 41 min left)"). `sync_keep_awake` runs every tick: it hands
+  the thread `EngineStatus::claude_work_at` (the newest sign of Claude
+  working: now while a turn runs, else the last prompt or tool event or
+  usage rise; any change of it is work, and a point of a rise for each
+  probe since the last reading is the probe's own, `UsageMark`), and saves `off` once the thread reports
+  `Ended`. A pick of the choice already on starts it over
+  (`Handle::pick`). The
+  engine is only read: keep awake adds no poll or probe and moves no
+  cadence (`a_keep_awake_change_polls_nothing`). A choice that can't be
+  saved still stands for the run (`keep_awake_after_reload`).
   `StatusSnapshot::spend` marks a spend-capped account, drawn as one Spend
   meter in the panel, the rows and the Overview),
   window (`ui/`), `daemon.rs` (drives the engine on its own thread: 0.5 s
-  tick, config re-read every 5 s and on `Command::ReloadSettings`),
+  tick, config re-read every 5 s and on `Command::ReloadSettings`; saves
+  the board's INFO as the firmware record on connect; runs a Bluetooth
+  update on `Command::UpdateFirmware`, with no payload writes while it
+  streams, then `restart_check` each tick: done once INFO shows the new
+  version and the link held 20 s after the board acked a payload
+  (`DeviceEvent::Ack`: it parsed, so the board keeps the image; a write alone
+  can be dropped), or the link alone 75 s, past the board's own minute with
+  no payload (`CONFIRM_AFTER_MS`); the old
+  version 20 s after DONE means it went back; no INFO in 2 min fails; a
+  board that already ran that version ends `reinstall`, and the Flash page
+  says only that it runs it, since a copy that didn't take reads the same),
   `hooks/` (`clawdmeter hook alert|clear|event` and the settings.json
   installer), `ipc.rs` (single-instance lock, status file, command queues,
   window lock), `onboarding.rs`, `boards.rs` (names, buy links,
-  illustrations), `chime.rs`.
+  illustrations), `chime.rs`, `keep_awake/` (the thread that runs the core
+  `Keeper`, owned by the tray, so `--daemon` has none; one backend per OS
+  behind `cfg`: `linux.rs` a logind `handle-lid-switch` lock plus the
+  desktop's suspend inhibitor, `windows.rs` the power plan through powrprof,
+  a power request and a hidden window that restores on `WM_ENDSESSION`,
+  `macos.rs` the root domain's `kPMSetClamshellSleepState`, an idle
+  assertion and an `atexit` hook for AppKit's own exit. On Windows and
+  macOS each hold also starts a guard, `clawdmeter keep-awake-guard <run>`:
+  a child in its own process group that waits on a stdin pipe and restores
+  when the app dies without dismissing it, if the restore record still
+  names that run (`Backend::heal_for`: the owner is read with the record
+  it acts on). The app's heal, hold and release and a guard's restore
+  each run under `<state>/keep-awake-restore.lock` (a bounded wait, so a
+  stuck holder can't hang quit); the macOS renew re-saving its own run's
+  marker doesn't need it. The Windows and macOS halves can't be run from Linux, so
+  check them on hardware when changing them; the macOS half can at least be
+  clippy-checked from Linux in a scratch crate that copies the `keep_awake`
+  modules, since only ring's C build stops the real cross-check).
 
 ## Running
 
@@ -110,15 +181,21 @@ is faked behind `FlashHardware`.
   `compare` render matches it, for side-by-side screenshots).
 - State lives in one dir, `~/.config/clawdmeter/` (Windows:
   `%LOCALAPPDATA%\Clawdmeter\`): `config`, `events.log`, `attention`,
-  `clear-<sid>`, `ble-address`, `daemon.log`, `usage-blocks.json`, app
+  `clear-<sid>`, `ble-address`, `daemon.log`, `usage-blocks.json`,
+  `firmware-update.json` (the window's Bluetooth update request), app
   state and locks.
 - Config keys: `config_dirs`, `codex_dirs` (Codex homes; absent = the
   discovered default, empty = none: `Settings::apply_codex_default`),
   `device_account` (the account the device shows, from the Overview's
   drop-down, `ui/overview.rs` `account_control`, or the tray's "Show on
-  device" submenu; both list `Settings::accounts` and show with two or
-  more; absent or `auto` = the selector's pick, "Latest active account".
-  Removing the account on the Accounts page clears it. `Engine::shown_choice` uses it while it's a listed folder with a
+  device" submenu, or a board button set to `next-account`; both menus
+  list `Settings::accounts` and show with two or more; absent or `auto` =
+  the selector's pick, "Most recent". Removing the account on the
+  Accounts page clears it. With two or more accounts every data payload
+  names the shown account as `an` (`payload::account_name`, `~/…` under
+  `Engine::set_home`) and marks the selector's pick `al:1`, so the board
+  shows it ("Auto: …") after a switch and every few verbs, and starts its
+  rate math over on another account's real numbers. `Engine::shown_choice` uses it while it's a listed folder with a
   reading (a dead Codex sign-in drops it) whose last 3 polls didn't all
   miss, else the selector's pick (which
   keeps running underneath, and can be the chosen account itself). A miss
@@ -127,26 +204,49 @@ is faked behind `FlashHardware`.
   stale (once, so the board shows the app's account), and so does a
   reconnect's resend of an account the board last had only as a replay
   (`polled_account`); a switch made by that account's own fresh poll is a
-  poll, as automatic switches always were. The app's rate tracker starts
-  over on another Claude account's numbers (`rate_account`). The board can't
-  tell accounts apart: another Claude account's next real poll reaches its
-  rate ring, so a drop over 5 points reads as a reset there (chime if on, and
-  Clawd's reaction) and a rise as heavy use, as automatic switches always
-  did. Known gap: the shown account's cadence follows every account's
+  poll, as automatic switches always were. A change of `al` alone (the
+  same account picked another way) goes out like a device setting, never
+  while stale (`mode_changed`; the next poll or alert carries it). The app's rate tracker starts
+  over on another Claude account's numbers (`rate_account`), and the board
+  does the same from `an`; firmware without `an` still reads another Claude
+  account's next real poll as a reset (a drop over 5 points) or heavy use,
+  as automatic switches always did there. Known gap: the shown account's cadence follows every account's
   prompts, so a chosen account with a window running is probed as often as
   every 2 min while another account works),
   `poll_interval`, `heartbeat_interval`,
   `reset_chime` and `alert_chime` (device chimes; the old `chime` / `beep`
   keys are read when these are absent), `desktop_chime` (the same ding on
-  this computer via rodio, ALSA on Linux), `clock`, `liveliness` (1–5,
+  this computer via rodio, ALSA on Linux), `keep_awake` (`off`/`1h`/`3h`/`7h`/`claude`/`on`,
+  default off: the tray's submenu, read by the tray only; `on` is Forever)
+  and `keep_awake_until` (a timed choice's end, unix seconds, written with
+  it and removed under any other choice), `clock`, `liveliness` (1–5,
   default 3: the Device page's Animation silliness slider, sent as `lv`),
   `attention_anim` (`off`/`10s`/`30s`/`2m`, default `2m`, sent as `aa`
-  seconds), `pace_marker` (default off, sent as `pm`), `menu_bar_usage`
+  seconds), `pace_marker` (default off, sent as `pm`), `reset_time`
+  (`countdown`/`time`/`both`, default `both`, sent as `rt` 0–2; with
+  `clock` off and `rt` 1 or 2 the time goes as `lt` with the host's `tf`,
+  not `t`, so the title stays "Usage"; a daylight-saving change before a
+  reset goes as `so`/`wo`, the minutes the clock moves), `screensaver`
+  (`off`/`2m`/`5m`/`10m`/`30m`, default `10m`, sent as `ss` minutes) and
+  `tap_face` (default on, sent as `pk`), both on the Device page,
+  `display_sleep` (`off`/`quiet`/`computer`/`idle`, default idle, sent as `ds` 0–3:
+  when the device's panel goes dark on its own) with `quiet_from` and
+  `quiet_to` (`HH:MM`, default `23:00` and `07:00`: the quiet hours, sent
+  with `ds:1` as `qs`/`qe`, the minutes until they next begin and end in
+  the host's local time, `payload::quiet_countdown`, counted afresh on
+  every write; on the Device page each end is an hour and a minute field,
+  typed or stepped with their arrows, the minute by 5), `menu_bar_usage`
   (default off; macOS only: the higher of the session and weekly
   percentages as the status item's title, `tray::menu_bar_title`), `button_primary`
   (default `space`), `button_secondary` (default `shift-tab`) and
   `button_pwr` (default `brightness`): `none`, `space`, `shift-tab`, `tab`,
-  `enter`, `escape`, `brightness`, a media key (`play-pause`,
+  `enter`, `escape`, `brightness`, `next-account` (code 7: the board sends
+  `{"next":true}` on TX, `DeviceEvent::NextAccount`; the daemon reads the
+  config, saves `Engine::next_device_account` (the next of the drop-down's
+  choices, most recent first, passing over an unreadable account and one
+  the device would show the same, `an` and `al`, or only `an` while stale)
+  through `write_settings`
+  and reloads at once, so it works headless too), a media key (`play-pause`,
   `previous-track`, `next-track`, `volume-down`, `volume-up`, `mute`) or a
   shortcut, modifiers and a key joined by `+` with an optional `hold`
   (`ctrl+shift+m`, `super+alt+k`, `ctrl+space hold`; `tap` marks one
@@ -215,7 +315,13 @@ Per account (`probe.rs`, `oauth.rs`):
 - **Clawdmeter never refreshes the token.** On an expired or rejected token,
   or none readable, it falls back to `claude -p /usage` (Claude Code
   refreshes its own token, and that doesn't start a window), under the same
-  backoff.
+  backoff. Neither `claude` call runs in a listed folder that doesn't exist
+  (the CLI would create it; `probe::cli_may_run`, `~/.claude` exempt): the
+  daemon tells the engine (`set_missing_folders`), which plans the idle
+  source for it, on its cadence and backoff. The endpoint still answers from
+  a Keychain token; an expired or refused one stays that error (a refused one
+  backs off), and none reads as signed out. A relative folder in the config
+  is under home.
 - **The probe must never start a window** (owner's rule). `choose_source`
   allows it only when the last known five-hour reset is more than 5 min away,
   or a prompt/tool event from that account came after it, within 5 h
@@ -310,7 +416,9 @@ runs or shows (bar the Accounts page's trial note).
   account's reading, so it leaves the choice, and counts toward "every
   account logged out" (`codex_signed_out`).
 - **Payload**: `Provider::Codex` adds `pv:"codex"`, `rc` and `rx` (each
-  held credit's local expiry date, ≤ 10; both absent when unknown), and
+  held credit's local expiry date, ≤ 10; both absent when unknown; a write
+  over 500 bytes drops the dates past the six the device shows,
+  `payload::RX_DEVICE_MAX`, before the alert text), and
   never `wf` or `fc` (Fable is Claude's; `Payload::from_reading_in`,
   `Engine::next_write`), so no Fable strip on a Codex screen. The
   Overview and tray label the main meter "Codex" and draw it neutral; the
@@ -365,7 +473,7 @@ runs or shows (bar the Accounts page's trial note).
   also queues `settings-changed` on `<state>/app-commands`; the tray (it
   takes the queue every 200 ms) forwards it as `Command::ReloadSettings`, so
   a device setting goes out within about a second. `Engine::next_write` sends
-  a changed `lv`/`aa`/`pm`/`k1`–`k3`/`th`/`fc` or clock format (`tf`, off
+  a changed `lv`/`aa`/`pm`/`rt`/`ss`/`pk`/`ds`/`k1`–`k3`/`th`/`fc`, new quiet hours or clock format (`tf`, off
   included) at once, unless the numbers are stale (then it waits for the
   next good poll).
   The 5 s re-read stays for hand edits and `--daemon` without a tray.
@@ -409,6 +517,30 @@ runs or shows (bar the Accounts page's trial note).
   every 5 s, not every tick. The demo's `--app-update`
   shows each download state with made-up notes (`linux`, `linux-menu`: the
   Linux menu closed or open); clicking Download there fetches for real.
+- Bluetooth updates on the Flash page: with a connected board whose INFO
+  says it takes updates (`StatusSnapshot::device_ota`) and an image for its
+  env, the Connect step leads with "Update over Bluetooth" ("Update your
+  board", USB second; Page mode only).
+  Its button offers an update or a reinstall (`release_offer`); a board
+  running something newer than the release, or a local build (`dev`), gets
+  no button, only a line pointing to USB (an older release may predate
+  Bluetooth updates).
+  It goes to Firmware with `Via::Bluetooth`; Install writes the app image to
+  `<cache>/firmware-update/` (emptied first: one image at a time), leaves
+  `firmware-update.json` (with an `id`) and
+  sends `firmware-update`; the tray hands it to the daemon. The Flash step
+  follows `StatusSnapshot::firmware_update` for that `id` (Cancel, until the
+  board is checking the image, sends `cancel-firmware-update`) and says so if
+  nothing picks it up within 15 s (`--daemon` reads no commands) or the
+  update vanishes from the status for 45 s. A window opened mid-update
+  follows the running one (`adopt_running_update`). A board with a slot
+  but a newer `otav` (`device_ota_slot`) is told to update the app first.
+  Older firmware (no INFO) gets a line
+  about installing over USB once; a single-slot board, "USB only". The
+  Device page names the board and version from INFO while it's connected
+  (not "last detected") and adds an "Updates over Bluetooth" pill; its
+  Update firmware button opens the Flash page. A failed install shows its
+  reason on the Flash step (USB or Bluetooth).
 - The wizard reuses the flasher (`FlashMode::Setup`: no step header,
   up-to-date boards can skip) and the Hooks page
   (`SettingsView::show(Page::Hooks, embedded)`). First run = no

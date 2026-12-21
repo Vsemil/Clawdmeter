@@ -325,6 +325,17 @@ impl std::fmt::Display for UsageError {
 impl std::error::Error for UsageError {}
 
 impl UsageError {
+    /// Short diagnostics for logs and --once. A timeout can come from the
+    /// HTTP client even when no Claude CLI was run.
+    pub fn diagnostic_for(&self, provider: Provider) -> String {
+        match (provider, self) {
+            (Provider::Codex, UsageError::Timeout) => "Codex usage request timed out".into(),
+            (Provider::Codex, UsageError::BadOutput(e) | UsageError::NoUsageLines(e)) => e.clone(),
+            (Provider::Codex, UsageError::TokenExpired) => "Codex sign-in expired".into(),
+            _ => self.to_string(),
+        }
+    }
+
     /// Errors that say this account can't be read at all until the user acts,
     /// as opposed to a glitch worth retrying.
     pub fn is_auth(&self) -> bool {
@@ -1222,6 +1233,15 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn diagnostic_names_the_provider_on_timeout() {
+        let timeout = UsageError::Timeout;
+        assert_eq!(timeout.diagnostic_for(Provider::Codex), "Codex usage request timed out");
+        assert_eq!(timeout.diagnostic_for(Provider::Claude), "claude /usage timed out");
+        let bad = UsageError::BadOutput("Codex usage endpoint answered HTTP 502".into());
+        assert_eq!(bad.diagnostic_for(Provider::Codex), "Codex usage endpoint answered HTTP 502");
+    }
+
     #[test]
     fn codex_weekly_only_requires_explicit_confirmation() {
         let now = Utc::now();

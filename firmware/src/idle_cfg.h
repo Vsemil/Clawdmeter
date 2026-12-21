@@ -10,15 +10,11 @@
 
 #define DISPLAY_DEFAULT_BRIGHTNESS  200      // active-screen brightness
 
-// With Claude Code hooks in: the screen also goes dark once Claude has been
-// resting (signals_resting) this long and nobody has touched the device for
-// as long, USB power or not; Claude working again wakes it.
-#define CLAUDE_IDLE_SLEEP_MS        (5UL * 60UL * 1000UL)   // 5 min
+// Default display sleep on USB or battery. Use hook activity when available,
+// otherwise the visible Codex meter and local input.
+#define REST_SLEEP_MS        (5UL * 60UL * 1000UL)   // 5 min
 
-// When false, the device never enters sleep while USB power is present (also
-// wakes from sleep when USB is plugged back in). Useful when sitting on a
-// desk plugged in — also covers battery-less hardware that's always on USB.
-// Set true to sleep regardless of power source.
+// Apply the 30-minute battery timeout on USB as well. Display sleep is independent.
 #define IDLE_SLEEP_WHEN_CHARGING    false
 
 // When true, a touch on the dark panel wakes the device (first touch is
@@ -26,3 +22,10 @@
 // fully ignored during sleep — useful if cats/sleeves brushing the panel
 // overnight would be a problem.
 #define IDLE_WAKE_ON_TOUCH          true
+
+// Display sleep (display_sleep.h). While it keeps the panel dark, a touch or
+// a button lights it for this long.
+#define SLEEP_PEEK_MS               (30UL * 1000UL)
+// "With computer": the link has to be down this long before the panel goes
+// dark, so a reconnect or a restart of the computer doesn't blank it.
+#define SLEEP_COMPUTER_GONE_MS      (2UL * 60UL * 1000UL)

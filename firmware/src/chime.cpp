@@ -29,10 +29,12 @@
 // ding with no buffer is skipped and logged.
 //
 // A board with no amp-enable line (amp_enable null) keeps the codec's DAC
-// muted between dings instead, so its always-on amp doesn't hiss. A board
-// with no codec (es8311_addr 0, a plain I2S amp) scales the samples by its
-// volume instead; with no amp_enable either, its amp stays on and the I2S
-// driver's auto-clear feeds it silence between dings.
+// muted between dings instead, so its always-on amp doesn't hiss. With
+// codec_first (chime.h) the DAC is muted between dings on a switched amp too,
+// so the amp never powers up or down into a live signal. A board with no
+// codec (es8311_addr 0, a plain I2S amp) scales the samples by its volume
+// instead; with no amp_enable either, its amp stays on and the I2S driver's
+// auto-clear feeds it silence between dings.
 
 // Share of the ding's own level (it peaks just under full scale): headroom
 // for the codec and the small amp. ChimeConfig.volume sets the loudness.
@@ -85,8 +87,28 @@ static bool es8311_setup(void) {
     es8311_sample_frequency_config(es, clk.mclk_frequency, clk.sample_frequency);
     es8311_microphone_config(es, false);
     es8311_voice_volume_set(es, cfg.volume, NULL);
-    if (!cfg.amp_enable) es8311_voice_mute(es, true);   // until a ding plays
+    if (!cfg.amp_enable || cfg.codec_first) es8311_voice_mute(es, true);   // until a ding plays
     return true;
+}
+
+static bool start_i2s(void) {
+    i2s.setPins(cfg.bclk, cfg.ws, cfg.dout, cfg.din, cfg.mclk);
+    if (i2s.begin(I2S_MODE_STD, cfg.sample_rate, I2S_DATA_BIT_WIDTH_16BIT,
+                  I2S_SLOT_MODE_STEREO, I2S_STD_SLOT_BOTH)) return true;
+    Serial.println("chime: I2S init failed");
+    return false;
+}
+
+// idle_off boards: the I2S driver's power-management lock blocks light sleep
+// while it runs, and the codec inputs must not float once the pins let go.
+static void i2s_park(void) {
+    i2s.end();
+    const int pins[] = { cfg.mclk, cfg.bclk, cfg.ws, cfg.dout };
+    for (int p : pins) {
+        if (p < 0) continue;
+        pinMode(p, OUTPUT);
+        digitalWrite(p, LOW);
+    }
 }
 
 static int16_t chunk[CHUNK_FRAMES * 2];      // stereo frames, off the task stack
@@ -193,9 +215,27 @@ static void stream_live(void) {
 }
 
 // Amp on (or, without an amp line, the DAC unmuted) only while a ding plays.
+// With codec_first both are switched: amp up before the DAC unmutes, DAC
+// muted before the amp goes down.
 static void output_on(bool on) {
-    if (cfg.amp_enable) cfg.amp_enable(on);
-    else if (es) es8311_voice_mute(es, !on);
+    if (!cfg.codec_first) {
+        if (cfg.amp_enable) cfg.amp_enable(on);
+        else if (es) es8311_voice_mute(es, !on);
+        return;
+    }
+    if (on) {
+        if (cfg.amp_enable) {
+            cfg.amp_enable(true);
+            delay(2);  // let the amp leave shutdown before unmuting
+        }
+        if (es) es8311_voice_mute(es, false);
+    } else {
+        if (es) es8311_voice_mute(es, true);
+        if (cfg.amp_enable) {
+            if (es) delay(2);  // let the muted output settle before the amp goes off
+            cfg.amp_enable(false);
+        }
+    }
 }
 
 // Play one sound (`arg`: a Melody; MELODY_DING is the ding, the others
@@ -213,6 +253,11 @@ static void chime_task(void* arg) {
         vTaskDelete(nullptr);
     }
 #endif
+    if (cfg.idle_off && !start_i2s()) {
+        Serial.println("chime: I2S restart failed, ding skipped");
+        playing = false;
+        vTaskDelete(nullptr);
+    }
     output_on(true);
     delay(8);                                  // let the amp settle (avoids turn-on pop)
     if (buffered) stream_mono(buf, frames);
@@ -223,6 +268,7 @@ static void chime_task(void* arg) {
     i2s.write((uint8_t*)chunk, sizeof(chunk)); // whole DMA queue play out
     delay(I2S_DMA_FRAMES * 1000 / cfg.sample_rate + 5);
     output_on(false);
+    if (cfg.idle_off) i2s_park();
     playing = false;
     vTaskDelete(nullptr);
 }
@@ -238,22 +284,29 @@ static void start_playback(uint8_t m) {
         playing = false;   // couldn't spawn — stay silent rather than wedge the flag
 }
 
+static bool setup_codec(void) {
+    if (cfg.es8311_addr == 0) {
+        sample_vol = (cfg.volume > 100 ? 100 : cfg.volume) / 100.0f;
+        return true;
+    }
+    if (es8311_setup()) return true;
+    Serial.println("chime: ES8311 init failed");
+    return false;
+}
+
 bool chime_init(const ChimeConfig& c) {
     cfg = c;
     if (cfg.amp_enable) cfg.amp_enable(false);   // amp off until we play
 
-    i2s.setPins(cfg.bclk, cfg.ws, cfg.dout, cfg.din, cfg.mclk);
-    if (!i2s.begin(I2S_MODE_STD, cfg.sample_rate, I2S_DATA_BIT_WIDTH_16BIT,
-                   I2S_SLOT_MODE_STEREO, I2S_STD_SLOT_BOTH)) {
-        Serial.println("chime: I2S init failed");
-        return false;
-    }
-    if (cfg.es8311_addr == 0) {
-        sample_vol = (cfg.volume > 100 ? 100 : cfg.volume) / 100.0f;
-    } else if (!es8311_setup()) {
-        Serial.println("chime: ES8311 init failed");
-        return false;
-    }
+    // codec_first: the codec is set up before I2S starts its MCLK. Rewriting
+    // its clock tree while MCLK runs made it NACK about one boot in three on
+    // the LCD-3.5-C (ESP_ERR_INVALID_STATE in es8311_clock_config), leaving
+    // the board silent. Writing its registers without MCLK worked there.
+    const bool ok = cfg.codec_first ? setup_codec() && start_i2s()
+                                    : start_i2s() && setup_codec();
+    // Also after a failed init: a running I2S would block light sleep for good.
+    if (cfg.idle_off) i2s_park();
+    if (!ok) return false;
     ready = true;
     // No boot ding: the device may start at night, before the app has said
     // how loud to be (quiet hours, `vo`).

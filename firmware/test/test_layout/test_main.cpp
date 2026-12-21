@@ -7,7 +7,8 @@
 #include <math.h>
 #include <initializer_list>
 #include "../../src/layout.cpp"
-#include "../../src/lang.cpp"
+#include "ui_text.h"
+#include "reset_time.h"
 
 struct Panel { const char* name; int16_t w, h; bool round; };
 
@@ -26,10 +27,11 @@ static const Panel PANELS[] = {
     { "T-Display S3 landscape", 320, 170, false },
     { "320x200 strip",        320, 200, false },
     { "M5StickS3",            135, 240, false },
-    { "AMOLED-1.32 / 1.43 / 1.75C", 466, 466, true },
+    { "AMOLED-1.32 / 1.43 / 1.75C / 1.75", 466, 466, true },
     { "LCD-2.1 / 2.8C",       480, 480, true  },
     { "ePaper 1.54",          200, 200, false },
     { "LCD-1.83",             240, 284, false },
+    { "LCD-3.5-C",            320, 480, false },
     { "Xingzhi Cube",         284, 240, false },
 };
 
@@ -75,6 +77,15 @@ static void check_apart(const char* what, Box a, Box b) {
 }
 
 static int text_w(const lv_font_t* f, const char* s) { return layout_text_width(f, s); }
+static int reset_w(const char* s, void*) { return layout_text_width(L.reset_font, s); }
+// The mode a reset line of that form is drawn in on both cards, as ui.cpp asks.
+static ResetTimeMode reset_shown(ResetTimeMode mode, int clock_fmt, bool day) {
+    const int w = (L.card[1].w > 0 && L.card[1].w < L.card[0].w ? L.card[1].w : L.card[0].w) - 2 * L.pad_x;
+    return reset_time_shown(mode, clock_fmt, day, reset_w, nullptr, w);
+}
+static const char* mode_name(ResetTimeMode m) {
+    return m == RESET_TIME_BOTH ? "both" : m == RESET_TIME_TIME ? "time" : "countdown";
+}
 // Ink height of a line of digits or capitals: the line box minus the descender.
 static int ink_h(const lv_font_t* f) { return f->line_height - f->base_line; }
 
@@ -159,6 +170,11 @@ static void check_panel(const Panel& p) {
     // Inside a card.
     const int inner_w = L.card[0].w - 2 * L.pad_x, inner_h = L.card[0].h - 2 * L.pad_y;
     const int pill_w = 2 * L.pill_pad_x + 4;   // padding + PILL_GAP
+    for (const char* label : L.codex_window) {
+        if (text_w(L.pct_font, "100%") + pill_w + text_w(L.pill_font, label) > inner_w)
+            fail("percentage vs account window", card(0));
+        if (p.w == 480 && p.h == 480 && label == L.pills[4]) fail("missing account window", card(0));
+    }
     for (int i : { 0, 1, 3, 4 })   // session, weekly, period, Codex: "100%" beside the pill
         if (text_w(L.pct_font, "100%") + pill_w + text_w(L.pill_font, L.pills[i]) > inner_w)
             fail("percentage vs pill", card(i == 0 ? 0 : 1));
@@ -167,6 +183,14 @@ static void check_panel(const Panel& p) {
         fail("spending vs pill", card(0));
     for (const char* s : L.reset_short ? S->reset_short_widest : S->reset_widest)
         if (text_w(L.reset_font, s) > inner_w) fail(s, card(0));
+    for (int fmt : { 12, 24 }) {
+        for (int mins : { 59, 1439, 10079 }) {
+            char line[64];
+            reset_time_format(line, sizeof(line), reset_shown(RESET_TIME_BOTH, fmt, mins >= 1440),
+                              mins, 1785474000, 0, fmt, "---", L.reset_short);
+            if (text_w(L.reset_font, line) > inner_w) fail(line, card(0));
+        }
+    }
     check_resets_card();
     if (text_w(L.period_font, L.period_short ? S->period_short_widest : S->period_widest) > inner_w)
         fail("period line", card(1));
@@ -186,7 +210,7 @@ static void check_panel(const Panel& p) {
 
     // Pairing hint: every variant's lines on the glass, apart, under the
     // header and over the status line.
-    const char* const* const SETS[] = { S->pair_pwr, S->pair_touch, S->pair_cleared };
+    const char* const* const SETS[] = { S->pair_pwr, S->pair_boot, S->pair_touch, S->pair_cleared };
     const Box status = status_box(S->status_required[0]);
     for (const char* const* set : SETS) {
         Box prev = { 0, 0, 0, 0 };
@@ -218,6 +242,15 @@ static void test_every_panel_fits(void) {
 // The same checks with the Russian table: its words are longer, so every
 // panel must fit them too (the device lays out for the language in use).
 static void test_every_panel_fits_ru(void) {
+    // The host metrics return zero for a missing glyph. Catch missing
+    // language fallbacks before a blank label can pass a width check.
+    for (const lv_font_t* font : { &font_styrene_12, &font_styrene_14, &font_styrene_16, &font_styrene_18,
+                                   &font_styrene_20, &font_styrene_24, &font_styrene_28, &font_styrene_48,
+                                   &font_mono_18, &font_mono_24, &font_mono_32, &font_tiempos_34, &font_tiempos_56 })
+        for (const char* glyph : { "Я", "ё", "Л", "ч" }) TEST_ASSERT_TRUE(text_w(font, glyph) > 0);
+    for (const char* glyph : { "Л", "и", "м", "т", "ы" })
+        TEST_ASSERT_TRUE(text_w(&font_tiempos_44, glyph) > 0);
+    TEST_ASSERT_TRUE(text_w(&font_styrene_32, "с") > 0);
     lang_select(&UI_TEXT_RU);
     for (const Panel& p : PANELS) check_panel(p);
     lang_select(&UI_TEXT_EN);
@@ -246,6 +279,10 @@ static void test_large_480x480(void) {
     TEST_ASSERT_EQUAL_INT16(100, L.pair_y);
     TEST_ASSERT_EQUAL_INT16(230, L.pair_line_y[3]);
     TEST_ASSERT_EQUAL_PTR(S->pill, L.pills);
+    // Both fits under a day out; a 12-hour weekday line keeps only its time.
+    TEST_ASSERT_EQUAL(RESET_TIME_BOTH, reset_shown(RESET_TIME_BOTH, 12, false));
+    TEST_ASSERT_EQUAL(RESET_TIME_TIME, reset_shown(RESET_TIME_BOTH, 12, true));
+    TEST_ASSERT_EQUAL(RESET_TIME_BOTH, reset_shown(RESET_TIME_BOTH, 24, true));
 }
 
 static void test_compact_368x448(void) {
@@ -259,6 +296,35 @@ static void test_compact_368x448(void) {
     TEST_ASSERT_EQUAL_PTR(&font_styrene_20, L.period_font);     // period line: one size down
     TEST_ASSERT_EQUAL_PTR(&font_styrene_28, L.pair_font[0]);
     TEST_ASSERT_EQUAL_INT16(-15, L.status_y);
+}
+
+// 320 wide is too narrow for the large rows: Styrene 32 numbers and
+// Styrene 18 pills and reset lines, not the 240x240 design's type.
+static void test_medium_320x480(void) {
+    L = layout_compute({ 320, 480, false });
+    TEST_ASSERT_EQUAL_INT16(8, L.card[0].x);    TEST_ASSERT_EQUAL_INT16(304, L.card[0].w);
+    TEST_ASSERT_EQUAL_INT16(107, L.card[0].y);  TEST_ASSERT_EQUAL_INT16(133, L.card[0].h);
+    TEST_ASSERT_EQUAL_INT16(263, L.card[1].y);
+    TEST_ASSERT_EQUAL_INT16(49, L.bar_y);       TEST_ASSERT_EQUAL_INT16(79, L.reset_y);
+    TEST_ASSERT_FALSE(L.small_icons);
+    TEST_ASSERT_EQUAL_INT16(LAYOUT_BATT_W_MID, L.batt_w);
+    TEST_ASSERT_EQUAL_INT16(276, L.batt_x);     TEST_ASSERT_EQUAL_INT16(7, L.batt_y);
+    TEST_ASSERT_EQUAL_INT16(4, L.title_y[0]);   TEST_ASSERT_EQUAL_INT16(161, L.title_cx);
+    TEST_ASSERT_EQUAL_PTR(&font_tiempos_44, L.title_font[0]);
+    TEST_ASSERT_EQUAL_PTR(&font_tiempos_34, L.title_font[1]);   // 12-hour clock: one size down
+    TEST_ASSERT_EQUAL_PTR(&font_styrene_32, L.pct_font);
+    TEST_ASSERT_EQUAL_PTR(&font_tiempos_34, L.ent_pct_font);
+    TEST_ASSERT_EQUAL_PTR(&font_styrene_18, L.pill_font);
+    TEST_ASSERT_EQUAL_PTR(&font_styrene_18, L.reset_font);
+    TEST_ASSERT_EQUAL_PTR(S->pill, L.pills);
+    TEST_ASSERT_EQUAL_PTR(&font_mono_24, L.status_font);
+    TEST_ASSERT_EQUAL_INT16(-15, L.status_y);
+    // Room for every reset line: "Resets 4d 20h (Wed 10:00pm)" is the widest.
+    for (int fmt : { 12, 24 })
+        for (bool day : { false, true }) {
+            TEST_ASSERT_EQUAL(RESET_TIME_TIME, reset_shown(RESET_TIME_TIME, fmt, day));
+            TEST_ASSERT_EQUAL(RESET_TIME_BOTH, reset_shown(RESET_TIME_BOTH, fmt, day));
+        }
 }
 
 static void test_large_410x502(void) {
@@ -362,6 +428,14 @@ static void print_layouts(void) {
                  p.name, L.resets_title, L.resets_ticket, L.resets_cols, L.resets_rows,
                  L.resets_font->line_height, L.resets_chip_h, L.resets_gap, L.resets_chips_y);
         TEST_MESSAGE(msg);
+        for (int fmt : { 12, 24 }) {
+            snprintf(msg, sizeof(msg), "%-22s reset time %d h (under a day / days): clock %s/%s, both %s/%s",
+                     p.name, fmt, mode_name(reset_shown(RESET_TIME_TIME, fmt, false)),
+                     mode_name(reset_shown(RESET_TIME_TIME, fmt, true)),
+                     mode_name(reset_shown(RESET_TIME_BOTH, fmt, false)),
+                     mode_name(reset_shown(RESET_TIME_BOTH, fmt, true)));
+            TEST_MESSAGE(msg);
+        }
     }
 }
 
@@ -371,6 +445,7 @@ int main(int, char**) {
     RUN_TEST(test_every_panel_fits_ru);
     RUN_TEST(test_large_480x480);
     RUN_TEST(test_compact_368x448);
+    RUN_TEST(test_medium_320x480);
     RUN_TEST(test_large_410x502);
     RUN_TEST(test_small_240x240);
     RUN_TEST(test_row_320x172);
