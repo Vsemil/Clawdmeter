@@ -4,7 +4,15 @@
 #include <esp_heap_caps.h>
 
 #include "display_geometry.h"
-#include "ota_ui.h"
+
+#if LV_USE_SNAPSHOT
+// LVGL snapshots a single object tree. Paint the top layer (face, peek,
+// update panel) last, onto the same buffer, just as a display refresh does.
+// During a rise or drop the meters must still show through the uncovered area.
+static void draw_overlay(lv_event_t* e) {
+    lv_obj_redraw(lv_event_get_layer(e), lv_layer_top());
+}
+#endif
 
 bool screenshot_supported(void) {
 #if !LV_USE_SNAPSHOT
@@ -30,8 +38,17 @@ Screenshot screenshot_take(void) {
     }
     lv_draw_buf_t draw_buf;
     lv_draw_buf_init(&draw_buf, g.width, g.height, LV_COLOR_FORMAT_RGB565, row_bytes, buf, size);
-    lv_obj_t* shown = ota_ui_visible() ? lv_layer_top() : lv_screen_active();
-    if (lv_snapshot_take_to_draw_buf(shown, LV_COLOR_FORMAT_RGB565, &draw_buf) != LV_RESULT_OK) {
+    lv_obj_t* screen = lv_screen_active();
+    lv_obj_update_layout(lv_layer_top());
+    lv_event_dsc_t* overlay = lv_obj_add_event_cb(screen, draw_overlay, LV_EVENT_DRAW_POST_END, nullptr);
+    if (!overlay) {
+        heap_caps_free(buf);
+        s.no_memory = true;
+        return s;
+    }
+    const lv_result_t result = lv_snapshot_take_to_draw_buf(screen, LV_COLOR_FORMAT_RGB565, &draw_buf);
+    lv_obj_remove_event_dsc(screen, overlay);
+    if (result != LV_RESULT_OK) {
         heap_caps_free(buf);
         return s;
     }

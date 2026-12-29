@@ -15,8 +15,7 @@ struct Screenshot {
 };
 
 // Draw the shown screen into a new PSRAM buffer, which the caller frees with
-// screenshot_free(). The update screen is drawn when it's up (it sits on the
-// top layer, which a snapshot of the active screen leaves out). LVGL's task
-// (the loop) only.
+// screenshot_free(). The snapshot includes the active screen and top layer
+// (screensaver, peek and firmware updates). LVGL's task (the loop) only.
 Screenshot screenshot_take(void);
 void screenshot_free(Screenshot& s);

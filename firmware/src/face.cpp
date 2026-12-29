@@ -185,6 +185,27 @@ static void apply_eyes(void) {
     eye_last[1] = eye_next[1];
 }
 
+// Draw the two round-ended strokes directly. Rotating two objects instead
+// needs temporary LVGL layers, which can run out of space during a snapshot.
+static void draw_stitch(lv_event_t* e) {
+    lv_area_t a;
+    lv_obj_get_coords(stitch, &a);
+    lv_draw_line_dsc_t d;
+    lv_draw_line_dsc_init(&d);
+    d.color = lv_color_hex(0x78ffd7);
+    d.width = S(22);
+    d.round_start = d.round_end = 1;
+    auto stroke = [&](int x1, int y1, int x2, int y2) {
+        d.p1.x = a.x1 + S(x1);
+        d.p1.y = a.y1 + S(y1);
+        d.p2.x = a.x1 + S(x2);
+        d.p2.y = a.y1 + S(y2);
+        lv_draw_line(lv_event_get_layer(e), &d);
+    };
+    stroke(25, 56, 49, 18);
+    stroke(18, 25, 56, 49);
+}
+
 static void place_stitch(void) {
     if (stitch && signals_show_bit())
         lv_obj_set_y(stitch, pose.y + eye_top + pose.eye_dy - S(76));
@@ -399,13 +420,7 @@ void face_apply_theme(void) {
         lv_obj_clear_flag(stitch, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_size(stitch, S(74), S(74));
         lv_obj_set_x(stitch, W / 2 - S(177));
-        for (int i = 0; i < 2; ++i) {
-            auto* thread = rect(stitch, S(4), S(26), S(66), S(22), lv_color_hex(0x78ffd7));
-            lv_obj_set_style_radius(thread, LV_RADIUS_CIRCLE, 0);
-            lv_obj_set_style_transform_pivot_x(thread, S(33), 0);
-            lv_obj_set_style_transform_pivot_y(thread, S(11), 0);
-            lv_obj_set_style_transform_rotation(thread, i ? 320 : -580, 0);
-        }
+        lv_obj_add_event_cb(stitch, draw_stitch, LV_EVENT_DRAW_MAIN, nullptr);
     }
     if (stitch) {
         if (signals_show_bit()) {

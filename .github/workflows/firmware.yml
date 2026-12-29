@@ -113,6 +113,9 @@ jobs:
           name: sim-autoshot
           path: sim-autoshot.bmp
           retention-days: 14
+      - name: Compare screenshots with the simulated display
+        working-directory: firmware
+        run: python3 sim/check_screenshot.py .pio/build/sim/program
       - name: Rotate a rectangular display with Bit and an active alert
         working-directory: firmware
         env:
