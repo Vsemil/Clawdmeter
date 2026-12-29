@@ -71,7 +71,7 @@ jobs:
       matrix:
         include:
           # Match the release host. Xcode 16.4 includes the Metal compiler.
-          - os: macos-15-intel
+          - os: macos-15
             lint: true
           - os: windows-latest
             lint: false
