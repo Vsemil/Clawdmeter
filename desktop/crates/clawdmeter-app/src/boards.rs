@@ -3,11 +3,12 @@
 //! for the app; bundled into the binary by [`crate::ui::Assets`]).
 
 use clawdmeter_core::buttons::Button;
+use clawdmeter_core::config::Rotation;
 
 /// One supported board.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoardInfo {
-    /// PlatformIO env.
+    /// Stable board preset ID reported as `env`.
     pub env: &'static str,
     /// Short name.
     pub name: &'static str,
@@ -35,10 +36,115 @@ pub struct BoardInfo {
     /// secondary buttons match the firmware's `BoardCaps::button_count`, PWR
     /// [`Self::pwr_button`].
     pub buttons: &'static [(Button, &'static str)],
+    /// The orientations its firmware can show (`BoardCaps::orient_turns` /
+    /// `orient_auto`): the Device page offers exactly these (`ro`), and
+    /// nothing on a board that never turns.
+    pub orientation: Orientation,
 }
 
-/// Every hardware env in `firmware/platformio.ini` (not `sim` / `native`).
-pub const BOARDS: [BoardInfo; 35] = [
+/// What turns a board's picture on Auto (`ro` -1): `BoardCaps::orient_auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoSource {
+    /// No Auto: fixed orientations only.
+    None,
+    /// The accelerometer follows the board.
+    MotionSensor,
+    /// A button turns it a quarter turn per press (no sensor).
+    Button,
+}
+
+/// The orientations a board's firmware supports, mirrored from its
+/// `board.h` (`BOARD_ORIENT_TURNS`, `BOARD_ORIENT_AUTO`; a test checks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Orientation {
+    /// Bit n: it can show the picture n clockwise quarter turns from upright.
+    pub turns: u8,
+    /// What drives Auto.
+    pub auto: AutoSource,
+}
+
+impl Orientation {
+    /// Never turns: no Display orientation field.
+    pub const NONE: Self = Self { turns: 0, auto: AutoSource::None };
+    /// A motion sensor and all four turns.
+    pub const MOTION_ALL: Self = Self { turns: 0b1111, auto: AutoSource::MotionSensor };
+    /// A turn button and all four turns.
+    pub const BUTTON_ALL: Self = Self { turns: 0b1111, auto: AutoSource::Button };
+
+    /// Fixed orientations only, bit n = turn n.
+    pub const fn fixed(turns: u8) -> Self {
+        Self { turns, auto: AutoSource::None }
+    }
+
+    /// Whether it turns at all.
+    pub fn any(self) -> bool {
+        self.turns != 0
+    }
+
+    /// The fixed turns it can show, in order.
+    pub fn turns_cw(self) -> impl Iterator<Item = u8> {
+        (0..4u8).filter(move |t| self.turns & (1 << t) != 0)
+    }
+
+    /// Can it show `r`? The firmware ignores anything else (`orientation.h`).
+    pub fn supports(self, r: Rotation) -> bool {
+        match r {
+            Rotation::Auto => self.auto != AutoSource::None,
+            Rotation::Fixed(t) => t < 4 && self.turns & (1 << t) != 0,
+        }
+    }
+
+    /// What it shows with no saved choice: Auto where there is a source,
+    /// else its first turn (`orient_default` in the firmware).
+    pub fn default_rotation(self) -> Option<Rotation> {
+        if self.auto != AutoSource::None {
+            return Some(Rotation::Auto);
+        }
+        self.turns_cw().next().map(Rotation::Fixed)
+    }
+
+    /// The next supported fixed turn clockwise after `t` (the turn arrow).
+    pub fn next_turn(self, t: u8) -> u8 {
+        (1..=4u8).map(|i| (t + i) & 3).find(|n| self.turns & (1 << n) != 0).unwrap_or(t)
+    }
+}
+
+/// A user-wired board has no fixed size or shop entry. The panel is
+/// described by its on-device profile. Device settings use angles here.
+const CUSTOM_BASE: BoardInfo = BoardInfo {
+    env: clawdmeter_flash::diy::ENV,
+    name: "Custom ESP32",
+    product: "ESP32 with a custom display",
+    width: 0,
+    height: 0,
+    buy_url: "https://www.espressif.com/en/products/devkits",
+    summary: "SPI or QSPI display · BOOT button",
+    chip: "ESP32",
+    pwr_button: true,
+    orientation: Orientation::fixed(0b1111),
+    buttons: &[(Button::Pwr, "BOOT")],
+};
+
+const CUSTOM: [BoardInfo; 3] = [
+    CUSTOM_BASE,
+    BoardInfo {
+        env: clawdmeter_flash::diy::Controller::S3.env(),
+        name: "Custom ESP32-S3",
+        product: "ESP32-S3 with a custom display",
+        chip: "ESP32-S3",
+        ..CUSTOM_BASE
+    },
+    BoardInfo {
+        env: clawdmeter_flash::diy::Controller::C6.env(),
+        name: "Custom ESP32-C6",
+        product: "ESP32-C6 with a custom display",
+        chip: "ESP32-C6",
+        ..CUSTOM_BASE
+    },
+];
+
+/// The ready-made boards shown in the shop.
+pub const BOARDS: [BoardInfo; 33] = [
     BoardInfo {
         env: "waveshare_amoled_216",
         name: "AMOLED 2.16",
@@ -49,6 +155,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "480×480 · 3 buttons",
         chip: "ESP32-S3",
         pwr_button: true,
+        orientation: Orientation::MOTION_ALL,
         buttons: &[(Button::Primary, "Left"), (Button::Pwr, "PWR"), (Button::Secondary, "Right")],
     },
     BoardInfo {
@@ -61,6 +168,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "368×448 · 2 buttons",
         chip: "ESP32-S3",
         pwr_button: true,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Primary, "BOOT"), (Button::Pwr, "PWR")],
     },
     BoardInfo {
@@ -73,6 +181,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "410×502 · watch",
         chip: "ESP32-S3",
         pwr_button: true,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Primary, "BOOT"), (Button::Pwr, "PWR")],
     },
     BoardInfo {
@@ -85,6 +194,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "240×240 · SPI TFT",
         chip: "ESP32-S3",
         pwr_button: true,
+        orientation: Orientation::MOTION_ALL,
         buttons: &[(Button::Primary, "BOOT"), (Button::Secondary, "Button 2"), (Button::Pwr, "PWR")],
     },
     BoardInfo {
@@ -97,6 +207,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "480×480 · RGB TFT",
         chip: "ESP32-S3",
         pwr_button: false,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Primary, "BOOT")],
     },
     BoardInfo {
@@ -109,6 +220,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "480×480 · round",
         chip: "ESP32-S3",
         pwr_button: false,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Primary, "BOOT")],
     },
     BoardInfo {
@@ -121,6 +233,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "480×480 · round",
         chip: "ESP32-S3",
         pwr_button: false,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Primary, "BOOT")],
     },
     BoardInfo {
@@ -133,6 +246,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "480×480 · ESP32-C6",
         chip: "ESP32-C6",
         pwr_button: true,
+        orientation: Orientation::MOTION_ALL,
         buttons: &[(Button::Primary, "Left"), (Button::Pwr, "PWR"), (Button::Secondary, "Right")],
     },
     BoardInfo {
@@ -145,6 +259,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "368×448 · ESP32-C6",
         chip: "ESP32-C6",
         pwr_button: true,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Primary, "BOOT"), (Button::Pwr, "PWR")],
     },
     BoardInfo {
@@ -157,6 +272,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "320×172 · landscape",
         chip: "ESP32-S3",
         pwr_button: true,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Pwr, "BOOT")],
     },
     BoardInfo {
@@ -169,6 +285,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "320×172 · ESP32-C6",
         chip: "ESP32-C6",
         pwr_button: true,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Pwr, "BOOT")],
     },
     BoardInfo {
@@ -181,6 +298,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "320×172 · C6 · no touch",
         chip: "ESP32-C6",
         pwr_button: true,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Pwr, "BOOT")],
     },
     BoardInfo {
@@ -193,6 +311,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "450×600 · AMOLED",
         chip: "ESP32-S3",
         pwr_button: false,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Primary, "BOOT")],
     },
     BoardInfo {
@@ -205,6 +324,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "240×284 · SPI TFT",
         chip: "ESP32-S3",
         pwr_button: true,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Primary, "BOOT"), (Button::Pwr, "PWR")],
     },
     BoardInfo {
@@ -217,6 +337,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "320×480 · SPI TFT · audio",
         chip: "ESP32-S3",
         pwr_button: true,
+        orientation: Orientation::MOTION_ALL,
         buttons: &[(Button::Primary, "BOOT"), (Button::Pwr, "PWR")],
     },
     BoardInfo {
@@ -229,6 +350,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "480×480 · RGB panel",
         chip: "ESP32-S3",
         pwr_button: false,
+        orientation: Orientation::NONE,
         buttons: &[],
     },
     BoardInfo {
@@ -241,6 +363,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "240×240 · SPI LCD",
         chip: "ESP32-S3",
         pwr_button: false,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Primary, "BOOT")],
     },
     BoardInfo {
@@ -253,6 +376,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "480×480 · RGB TFT",
         chip: "ESP32-S3",
         pwr_button: true,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Pwr, "Button")],
     },
     BoardInfo {
@@ -265,6 +389,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "240×320 · SPI TFT",
         chip: "ESP32-S3",
         pwr_button: true,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Pwr, "BOOT")],
     },
     BoardInfo {
@@ -277,6 +402,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "284×240 · SPI TFT",
         chip: "ESP32-S3",
         pwr_button: true,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Primary, "BOOT"), (Button::Pwr, "MID"), (Button::Secondary, "VOL")],
     },
     BoardInfo {
@@ -289,6 +415,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "200×200 · e-paper",
         chip: "ESP32-S3",
         pwr_button: true,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Primary, "BOOT"), (Button::Pwr, "PWR")],
     },
     BoardInfo {
@@ -301,6 +428,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "200×200 · e-paper · ESP32-C6",
         chip: "ESP32-C6",
         pwr_button: true,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Primary, "BOOT"), (Button::Pwr, "PWR")],
     },
     BoardInfo {
@@ -313,6 +441,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "170×320 · 2 buttons",
         chip: "ESP32-S3",
         pwr_button: true,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Primary, "BOOT"), (Button::Pwr, "Button 2")],
     },
     BoardInfo {
@@ -325,6 +454,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "240×320 · touch only",
         chip: "ESP32-S3",
         pwr_button: false,
+        orientation: Orientation::NONE,
         buttons: &[],
     },
     BoardInfo {
@@ -337,6 +467,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "320×240 · 3 buttons · no touch",
         chip: "ESP32",
         pwr_button: true,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Primary, "A"), (Button::Pwr, "B"), (Button::Secondary, "C")],
     },
     BoardInfo {
@@ -349,6 +480,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "320×240 · touch · 3 touch buttons",
         chip: "ESP32",
         pwr_button: true,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Primary, "A"), (Button::Pwr, "B"), (Button::Secondary, "C")],
     },
     BoardInfo {
@@ -361,54 +493,33 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "135×240 · no touch",
         chip: "ESP32-S3",
         pwr_button: true,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Primary, "A"), (Button::Pwr, "B")],
     },
     BoardInfo {
         env: "esp32_2432s028r",
         name: "CYD 2.8",
-        product: "ESP32-2432S028R Cheap Yellow Display (portrait)",
+        product: "ESP32-2432S028R Cheap Yellow Display",
         width: 240,
         height: 320,
         buy_url: "https://www.amazon.com/dp/B0BVFXR313",
         summary: "240×320 · resistive touch · 1 button",
         chip: "ESP32",
         pwr_button: true,
-        buttons: &[(Button::Pwr, "BOOT")],
-    },
-    BoardInfo {
-        env: "esp32_2432s028r_landscape",
-        name: "CYD 2.8 landscape",
-        product: "ESP32-2432S028R Cheap Yellow Display (landscape)",
-        width: 320,
-        height: 240,
-        buy_url: "https://www.amazon.com/dp/B0BVFXR313",
-        summary: "320×240 · resistive touch · 1 button",
-        chip: "ESP32",
-        pwr_button: true,
+        orientation: Orientation::fixed(0b0011),
         buttons: &[(Button::Pwr, "BOOT")],
     },
     BoardInfo {
         env: "esp32_2432s024c",
         name: "CYD 2.4",
-        product: "ESP32-2432S024C Cheap Yellow Display (portrait)",
+        product: "ESP32-2432S024C Cheap Yellow Display",
         width: 240,
         height: 320,
         buy_url: "https://www.amazon.com/dp/B0CLGD2DG6",
         summary: "240×320 · capacitive touch · 1 button",
         chip: "ESP32",
         pwr_button: true,
-        buttons: &[(Button::Pwr, "BOOT")],
-    },
-    BoardInfo {
-        env: "esp32_2432s024c_landscape",
-        name: "CYD 2.4 landscape",
-        product: "ESP32-2432S024C Cheap Yellow Display (landscape)",
-        width: 320,
-        height: 240,
-        buy_url: "https://www.amazon.com/dp/B0CLGD2DG6",
-        summary: "320×240 · capacitive touch · 1 button",
-        chip: "ESP32",
-        pwr_button: true,
+        orientation: Orientation::fixed(0b0011),
         buttons: &[(Button::Pwr, "BOOT")],
     },
     BoardInfo {
@@ -421,6 +532,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "466×466 · round",
         chip: "ESP32-S3",
         pwr_button: true,
+        orientation: Orientation::BUTTON_ALL,
         buttons: &[(Button::Pwr, "PWR")],
     },
     BoardInfo {
@@ -433,6 +545,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "466×466 · round",
         chip: "ESP32-S3",
         pwr_button: false,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Primary, "BOOT")],
     },
     BoardInfo {
@@ -445,6 +558,7 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "466×466 · round",
         chip: "ESP32-S3",
         pwr_button: true,
+        orientation: Orientation::NONE,
         buttons: &[(Button::Primary, "BOOT"), (Button::Pwr, "PWR")],
     },
     BoardInfo {
@@ -457,13 +571,16 @@ pub const BOARDS: [BoardInfo; 35] = [
         summary: "466×466 · round",
         chip: "ESP32-S3",
         pwr_button: true,
+        orientation: Orientation::MOTION_ALL,
         buttons: &[(Button::Primary, "BOOT"), (Button::Pwr, "PWR")],
     },
 ];
 
 /// Look up a board by env.
+/// A retired env (a CYD `_landscape` image) finds its board.
 pub fn board(env: &str) -> Option<&'static BoardInfo> {
-    BOARDS.iter().find(|b| b.env == env)
+    let env = clawdmeter_flash::manifest::current_env(env);
+    BOARDS.iter().chain(&CUSTOM).find(|b| b.env == env)
 }
 
 /// The firmware board folder an env builds from. Variant envs share their
@@ -473,6 +590,7 @@ pub fn board(env: &str) -> Option<&'static BoardInfo> {
 /// a board running the wrong one reports that one's env.
 pub fn firmware_folder(env: &str) -> &str {
     match env {
+        env if clawdmeter_flash::diy::is_custom(env) => "diy_esp32",
         "waveshare_lcd_28c" => "waveshare_lcd_21",
         env => env.trim_end_matches("_landscape"),
     }
@@ -481,6 +599,9 @@ pub fn firmware_folder(env: &str) -> &str {
 impl BoardInfo {
     /// The illustration's asset path (see [`crate::ui::Assets`]).
     pub fn illustration(&self) -> String {
+        if clawdmeter_flash::diy::is_custom(self.env) {
+            return "boards/diy_esp32.svg".into();
+        }
         format!("boards/{}.svg", self.env)
     }
 
@@ -495,46 +616,29 @@ impl BoardInfo {
 mod tests {
     use super::*;
 
-    /// `firmware_folder` agrees with the folder each env's `build_src_filter`
-    /// includes in platformio.ini (following `extends`), so a new variant
-    /// can't be missed or a family split by accident.
+    fn all_boards() -> impl Iterator<Item = BoardInfo> {
+        BOARDS.into_iter().chain(CUSTOM)
+    }
+
     #[test]
-    fn firmware_folders_match_platformio() {
-        let ini = include_str!("../../../../firmware/platformio.ini");
-        let mut folder = std::collections::HashMap::new();
-        let mut extends = std::collections::HashMap::new();
-        let mut env = None;
-        for line in ini.lines() {
-            let line = line.trim();
-            if line.starts_with('[') {
-                env = line.strip_prefix("[env:").and_then(|l| l.strip_suffix(']'));
-            } else if let Some(e) = env {
-                if let Some(parent) = line.strip_prefix("extends").and_then(|r| r.trim_start().strip_prefix('=')) {
-                    extends.insert(e, parent.trim().trim_start_matches("env:"));
-                } else if let Some(f) = line.strip_prefix("+<boards/").and_then(|r| r.strip_suffix("/>")) {
-                    folder.insert(e, f);
-                }
-            }
-        }
-        for b in BOARDS {
-            let mut e = b.env;
-            while !folder.contains_key(e) {
-                e = extends.get(e).unwrap_or_else(|| panic!("{}: no board folder in platformio.ini", b.env));
-            }
-            assert_eq!(firmware_folder(b.env), folder[e], "{}", b.env);
+    fn board_families_match_the_shared_firmware() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../firmware/src/boards");
+        for b in all_boards() {
+            let source = if clawdmeter_flash::diy::is_custom(b.env) { "diy_esp32" } else { b.env };
+            let caps = std::fs::read_to_string(root.join(source).join("caps.cpp")).unwrap();
+            let family = firmware_folder(b.env);
+            assert!(source == family || caps.contains(&format!("../{family}/caps.cpp")), "{}", b.env);
         }
     }
 
     #[test]
-    fn every_firmware_env_is_listed() {
-        let ini = include_str!("../../../../firmware/platformio.ini");
-        for line in ini.lines() {
-            if let Some(env) = line.strip_prefix("[env:").and_then(|l| l.strip_suffix(']')) {
-                if env == "sim" || env == "native" {
-                    continue;
-                }
-                assert!(board(env).is_some(), "{env} missing from BOARDS");
-            }
+    fn every_firmware_preset_is_listed() {
+        use clawdmeter_flash::delivery::PRESETS;
+        assert_eq!(all_boards().count(), PRESETS.len());
+        for p in PRESETS {
+            let b = board(p.env).unwrap_or_else(|| panic!("{} missing from BOARDS", p.env));
+            assert_eq!(b.env, p.env);
+            assert_eq!(clawdmeter_flash::manifest::normalize_chip(b.chip), p.chip, "{}", b.env);
         }
     }
 
@@ -549,7 +653,7 @@ mod tests {
                 l.trim().strip_prefix("#define ")?.strip_prefix(name)?.split_whitespace().next()?.parse().ok()
             })
         };
-        for b in BOARDS {
+        for b in all_boards() {
             let dir = boards.join(firmware_folder(b.env));
             let caps = std::fs::read_to_string(dir.join("caps.cpp")).unwrap();
             let value = caps.split(".button_count").nth(1).and_then(|r| r.split(',').next()).unwrap();
@@ -575,7 +679,7 @@ mod tests {
     #[test]
     fn pwr_buttons_match_the_firmware() {
         let boards = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../firmware/src/boards");
-        for b in BOARDS {
+        for b in all_boards() {
             let caps = std::fs::read_to_string(boards.join(firmware_folder(b.env)).join("caps.cpp")).unwrap();
             let value = caps.split(".has_pwr_button").nth(1).and_then(|r| r.split(',').next()).unwrap();
             let firmware = match value.trim_start_matches([' ', '=']).trim() {
@@ -587,12 +691,101 @@ mod tests {
         }
     }
 
+    /// `orientation` matches the board's firmware: `caps.cpp` takes
+    /// `BOARD_ORIENT_TURNS` / `BOARD_ORIENT_AUTO` from `board.h` on boards
+    /// that turn, and leaves both out (0) on the rest.
+    #[test]
+    fn orientation_matches_the_firmware() {
+        let boards = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../firmware/src/boards");
+        let define = |text: &str, name: &str| -> Option<String> {
+            text.lines().find_map(|l| {
+                let rest = l.trim().strip_prefix("#define ")?.strip_prefix(name)?;
+                rest.starts_with(char::is_whitespace).then(|| rest.trim().to_owned())
+            })
+        };
+        for b in all_boards() {
+            let dir = boards.join(firmware_folder(b.env));
+            let caps = std::fs::read_to_string(dir.join("caps.cpp")).unwrap();
+            let board_h = std::fs::read_to_string(dir.join("board.h")).unwrap_or_default();
+            if let Some(controller) = clawdmeter_flash::diy::Controller::from_env(b.env) {
+                assert!(caps.contains("panel.turns"));
+                assert!(caps.contains(".orient_auto  = ORIENT_AUTO_NONE"));
+                let supported = controller.panels().fold(0, |mask, panel| mask | panel.turns());
+                assert_eq!(b.orientation, Orientation::fixed(supported));
+                continue;
+            }
+            let uses = caps.contains(".orient_turns = BOARD_ORIENT_TURNS");
+            assert_eq!(uses, caps.contains(".orient_auto  = BOARD_ORIENT_AUTO"), "{}: caps.cpp sets one field", b.env);
+            if !uses {
+                assert!(!caps.contains(".orient_turns"), "{}: caps.cpp sets orient_turns some other way", b.env);
+                assert_eq!(b.orientation, Orientation::NONE, "{}: the firmware never turns", b.env);
+                continue;
+            }
+            // The LCD-1.54's are conditional on LCD_AUTO_ROTATE (default 1).
+            let auto_rotate = define(&board_h, "LCD_AUTO_ROTATE").map(|v| v != "0").unwrap_or(true);
+            let turns = define(&board_h, "BOARD_ORIENT_TURNS").expect("BOARD_ORIENT_TURNS");
+            let turns = match turns.as_str() {
+                "(LCD_AUTO_ROTATE ? 0x0F : 0)" => {
+                    if auto_rotate {
+                        0x0F
+                    } else {
+                        0
+                    }
+                }
+                v => u8::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or_else(|_| panic!("{}: {v}", b.env)),
+            };
+            let auto = match define(&board_h, "BOARD_ORIENT_AUTO").expect("BOARD_ORIENT_AUTO").as_str() {
+                "ORIENT_AUTO_IMU" => AutoSource::MotionSensor,
+                "ORIENT_AUTO_BUTTON" => AutoSource::Button,
+                "ORIENT_AUTO_NONE" => AutoSource::None,
+                "(LCD_AUTO_ROTATE ? ORIENT_AUTO_IMU : ORIENT_AUTO_NONE)" => {
+                    if auto_rotate {
+                        AutoSource::MotionSensor
+                    } else {
+                        AutoSource::None
+                    }
+                }
+                v => panic!("{}: BOARD_ORIENT_AUTO {v}", b.env),
+            };
+            assert_eq!(b.orientation, Orientation { turns, auto }, "{}", b.env);
+            // Auto needs a motion sensor where it says so: the board reports one.
+            if auto == AutoSource::MotionSensor {
+                assert!(caps.contains(".has_imu = true") || caps.contains("BOARD_HAS_IMU"), "{}: no IMU", b.env);
+            }
+        }
+    }
+
+    #[test]
+    fn orientation_rules() {
+        let fixed = Orientation::fixed(0b1001);
+        assert!(!fixed.supports(Rotation::Auto), "no sensor: no Auto");
+        assert!(fixed.supports(Rotation::Fixed(3)) && !fixed.supports(Rotation::Fixed(1)));
+        assert_eq!(fixed.default_rotation(), Some(Rotation::Fixed(0)));
+        assert_eq!(fixed.next_turn(0), 3);
+        assert_eq!(fixed.next_turn(3), 0);
+        assert_eq!(Orientation::MOTION_ALL.default_rotation(), Some(Rotation::Auto));
+        assert_eq!(Orientation::MOTION_ALL.next_turn(3), 0);
+        assert_eq!(Orientation::NONE.default_rotation(), None);
+        assert!(!Orientation::NONE.any());
+    }
+
+    /// One preset per physical board. No orientation-only IDs, and the
+    /// retired ones still find their board.
+    #[test]
+    fn no_orientation_envs() {
+        for b in all_boards() {
+            assert!(!b.env.ends_with("_landscape"), "{}", b.env);
+        }
+        assert_eq!(board("esp32_2432s028r_landscape").map(|b| b.env), Some("esp32_2432s028r"));
+        assert_eq!(board("esp32_2432s024c_landscape").map(|b| b.env), Some("esp32_2432s024c"));
+    }
+
     /// Each button once, named, PWR listed exactly where the firmware reads
     /// one, and a secondary only beside a primary (`k2` is the second of
     /// `button_count`).
     #[test]
     fn button_layouts_are_consistent() {
-        for b in BOARDS {
+        for b in all_boards() {
             let has = |k: Button| b.buttons.iter().filter(|(x, _)| *x == k).count();
             for k in Button::ALL {
                 assert!(has(k) <= 1, "{}: {k:?} listed twice", b.env);
@@ -605,7 +798,7 @@ mod tests {
 
     #[test]
     fn every_board_has_art_and_a_shop() {
-        for b in BOARDS {
+        for b in all_boards() {
             assert!(crate::ui::Assets::get(&b.illustration()).is_some(), "{} has no illustration", b.env);
             assert!(b.buy_url.starts_with("https://"), "{}", b.env);
         }

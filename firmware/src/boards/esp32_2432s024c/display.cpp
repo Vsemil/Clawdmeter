@@ -1,17 +1,23 @@
 #include "../../hal/display_hal.h"
+#include "../../clawd_prefs.h"
+#include "../../display_geometry.h"
+#include "../../rotation_transition.h"
 #include "board.h"
 
 #include <Adafruit_ST7789.h>
 #include <Arduino.h>
 #include <SPI.h>
 
-static SPIClass display_spi(HSPI);
-static Adafruit_ST7789 display(
-    &display_spi,
-    LCD_CS,
-    LCD_DC,
-    LCD_RESET
-);
+namespace CLAWD_BOARD {
+
+static SPIClass& display_spi() {
+    static SPIClass instance(HSPI);
+    return instance;
+}
+static Adafruit_ST7789& display() {
+    static Adafruit_ST7789 instance(&display_spi(), LCD_CS, LCD_DC, LCD_RESET);
+    return instance;
+}
 
 static int32_t clamp_coordinate(int32_t value, int32_t maximum) {
     if (value < 0) {
@@ -24,33 +30,34 @@ static int32_t clamp_coordinate(int32_t value, int32_t maximum) {
 }
 
 void display_hal_init(void) {
-    display_spi.begin(LCD_SCLK, LCD_MISO, LCD_MOSI, LCD_CS);
+    display_spi().begin(LCD_SCLK, LCD_MISO, LCD_MOSI, LCD_CS);
     if (!ledcAttach(LCD_BACKLIGHT, 5000, 8)) {
         Serial.println("Backlight PWM attach failed");
     }
 }
 
+// Portrait (turn 0) or landscape (turn 1). Adafruit's setRotation sizes its
+// own clipping; the panel uses BGR and needs MY instead of MX in portrait to
+// avoid mirroring, and landscape additionally needs MX and MV. These two
+// MADCTL values are the ones the portrait and _landscape images shipped
+// with; no other orientation is offered (BOARD_ORIENT_TURNS).
+static void apply_rotation(uint8_t turn) {
+    const bool landscape = turn == LCD_TURN_LANDSCAPE;
+    display().setRotation(landscape ? LCD_ROTATION_LANDSCAPE : 0);
+    uint8_t madctl = landscape ? 0xE8 : 0x88;
+    display().sendCommand(ST77XX_MADCTL, &madctl, 1);
+}
+
 void display_hal_begin(void) {
-    display.init(LCD_NATIVE_WIDTH, LCD_NATIVE_HEIGHT, SPI_MODE0);
-    display.setSPISpeed(40000000);
-    display.setRotation(LCD_ROTATION);
-    // The panel uses BGR and needs MY instead of MX in portrait to avoid
-    // mirroring. Rotation 3 additionally needs MX and MV.
-    uint8_t madctl = LCD_ROTATION == 3 ? 0xE8 : 0x88;
-    display.sendCommand(ST77XX_MADCTL, &madctl, 1);
-    display.invertDisplay(false);
-    display.fillScreen(ST77XX_BLACK);
+    display().init(LCD_NATIVE_WIDTH, LCD_NATIVE_HEIGHT, SPI_MODE0);
+    display().setSPISpeed(40000000);
+    apply_rotation(0);
+    rotation_transition_begin(0);
+    display().invertDisplay(false);
+    display().fillScreen(ST77XX_BLACK);
     display_hal_set_brightness(200);
-    Serial.printf(
-        "Display ST7789 ready (%dx%d %s, HSPI 40MHz)\n",
-        LCD_WIDTH,
-        LCD_HEIGHT,
-#ifdef BOARD_LANDSCAPE
-        "landscape"
-#else
-        "portrait"
-#endif
-    );
+    Serial.printf("Display ST7789 ready (%dx%d native, HSPI 40MHz)\n",
+                  LCD_NATIVE_WIDTH, LCD_NATIVE_HEIGHT);
 }
 
 void display_hal_set_brightness(uint8_t level) {
@@ -64,10 +71,14 @@ void display_hal_draw_bitmap(
     int32_t height,
     const uint16_t* pixels
 ) {
-    display.drawRGBBitmap(x, y, pixels, width, height);
+    display().drawRGBBitmap(x, y, pixels, width, height);
 }
 
-void display_hal_tick(void) {}
+// The shared transition blanks, switches, relays out at the new size and
+// ramps back (rotation_transition.h), from loop(), never inside a flush.
+void display_hal_tick(void) {
+    rotation_transition_tick(display_rotation_quadrant(), apply_rotation);
+}
 
 void display_hal_round_area(
     int32_t* x1,
@@ -75,8 +86,11 @@ void display_hal_round_area(
     int32_t* x2,
     int32_t* y2
 ) {
-    *x1 = clamp_coordinate(*x1, LCD_WIDTH - 1);
-    *y1 = clamp_coordinate(*y1, LCD_HEIGHT - 1);
-    *x2 = clamp_coordinate(*x2, LCD_WIDTH - 1);
-    *y2 = clamp_coordinate(*y2, LCD_HEIGHT - 1);
+    const DisplayGeometry g = display_geometry();   // portrait or landscape now
+    *x1 = clamp_coordinate(*x1, g.width - 1);
+    *y1 = clamp_coordinate(*y1, g.height - 1);
+    *x2 = clamp_coordinate(*x2, g.width - 1);
+    *y2 = clamp_coordinate(*y2, g.height - 1);
 }
+
+}  // namespace CLAWD_BOARD

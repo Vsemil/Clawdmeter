@@ -22,6 +22,7 @@ pub mod keep_awake;
 pub mod logger;
 pub mod mcp;
 pub mod onboarding;
+pub mod screenshot;
 pub mod tray;
 pub mod ui;
 

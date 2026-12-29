@@ -12,7 +12,7 @@
 
 enum AlertKind : uint8_t {
     AK_NONE,         // no `k` (an older app): the message is shown as sent
-    AK_PERMISSION,   // a tool needs permission ("other" types too)
+    AK_PERMISSION,   // a tool needs permission
     AK_QUESTION,     // Claude asks a question
     AK_IDLE,         // the prompt is waiting for your reply
     AK_ELICITATION,  // an MCP server asks for input
@@ -22,6 +22,7 @@ enum AlertKind : uint8_t {
     AK_CAL,          // a meeting soon
     AK_CAL_START,    // the meeting has started
     AK_MESSAGE,      // free text: shown as sent
+    AK_OTHER,        // a notification without a specific request
     AK_COUNT
 };
 

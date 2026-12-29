@@ -64,6 +64,8 @@ macro_rules! bundled {
 
 const ASSETS: &[(&str, &[u8])] = bundled![
     "boards": [
+        "diy_esp32",
+        "wroom",
         "waveshare_amoled_216",
         "waveshare_amoled_216_c6",
         "waveshare_amoled_18",
@@ -85,9 +87,7 @@ const ASSETS: &[(&str, &[u8])] = bundled![
         "waveshare_amoled_175c",
         "waveshare_amoled_175",
         "esp32_2432s024c",
-        "esp32_2432s024c_landscape",
         "esp32_2432s028r",
-        "esp32_2432s028r_landscape",
         "m5sticks3",
         "m5stack_fire",
         "m5stack_core2",
@@ -109,6 +109,7 @@ const ASSETS: &[(&str, &[u8])] = bundled![
         "webhook",
         "settings",
         "rotate-ccw",
+        "rotate-cw",
         "refresh-cw",
         "power",
         "x",
@@ -134,6 +135,7 @@ const ASSETS: &[(&str, &[u8])] = bundled![
         "linux",
         "ticket",
         "bell",
+        "info",
     ],
 ];
 
@@ -157,7 +159,7 @@ impl AssetSource for Assets {
 /// Options for the window.
 #[derive(Debug, Clone, Default)]
 pub struct WindowArgs {
-    /// Flash page: a local release `manifest.json` to use instead of GitHub.
+    /// Flash page: a local release `manifest-v3.json` to use instead of GitHub.
     pub manifest: Option<std::path::PathBuf>,
 }
 

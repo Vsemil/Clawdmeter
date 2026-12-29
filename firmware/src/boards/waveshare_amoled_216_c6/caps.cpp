@@ -1,6 +1,8 @@
 #include "../../hal/board_caps.h"
 #include "board.h"
 
+namespace CLAWD_BOARD {
+
 static const BoardCaps caps = {
     .name = BOARD_NAME,
     .width = LCD_WIDTH,
@@ -8,7 +10,8 @@ static const BoardCaps caps = {
     // BOOT (primary) + KEY (secondary) GPIO buttons. PWR is on the AXP
     // PKEY and handled separately (not counted here).
     .button_count = (uint8_t)(1 + BOARD_HAS_SECONDARY_BUTTON),
-    .has_rotation = (bool)BOARD_HAS_ROTATION,
+    .orient_turns = BOARD_ORIENT_TURNS,   // board.h
+    .orient_auto  = BOARD_ORIENT_AUTO,
     .has_battery = (bool)BOARD_HAS_BATTERY,
     .has_imu = (bool)BOARD_HAS_IMU,
     .minimal_ui   = false,   // full animated UI; true for e-ink / slow panels
@@ -17,3 +20,5 @@ static const BoardCaps caps = {
 };
 
 const BoardCaps& board_caps(void) { return caps; }
+
+}  // namespace CLAWD_BOARD

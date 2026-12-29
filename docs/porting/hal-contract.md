@@ -4,6 +4,19 @@ Each board implements the interfaces in `firmware/src/hal/`. Shared code
 uses these interfaces for hardware access. Initialization order, bounded
 I2C work, and edge-triggered input are part of the contract.
 
+## Preset dispatch
+
+`firmware/src/board_registry.cpp` binds the functions in `HAL_METHODS`
+for each preset in the family. Include the public headers outside
+`namespace CLAWD_BOARD` and implement the functions inside it. Use
+ordinary C++ linkage for the preset's `board_init()`. Only the shared
+dispatcher exports the entry point called by `main.cpp`.
+
+Keep constructors that touch pins, start buses or allocate buffers out
+of global scope. Initialize only after preset selection. A missing required
+hook breaks the entire family build. For an absent peripheral implement
+a safe stub and declare the capability accurately.
+
 ## `board_caps.h`
 
 Runtime description of the board. Provided by your `caps.cpp` as a
@@ -19,15 +32,15 @@ sync with the compile-time `BOARD_HAS_*` flags in `board.h`.
 | `display_hal_init`          | Construct the display bus and driver (QSPI, SPI, or RGB). Must run AFTER `board_init()` so any IO expander has released the LCD reset line. |
 | `display_hal_begin`         | `gfx->begin()`, clear screen, set default brightness. Allocate any rotation buffers needed by `display_hal_draw_bitmap`. |
 | `display_hal_set_brightness`| Pass-through to the driver. Driver-defined scale (typically 0..255). |
-| `display_hal_draw_bitmap`   | Push a w×h RGB565 strip at (x, y). If the panel can't rotate natively, apply CPU rotation here before pushing — `imu_hal_rotation_quadrant()` returns the current orientation. **Must complete inside LVGL's render budget** (a few ms at typical strip sizes). |
-| `display_hal_tick`          | Per-loop housekeeping — used by rotation-aware boards to blank the panel + ramp brightness during a rotation transition. No-op on boards without rotation. |
+| `display_hal_draw_bitmap`   | Push a w×h RGB565 strip at (x, y). If the panel can't rotate natively, apply CPU rotation here before pushing, by `rotation_transition_shown()` (`rotation_transition.h`): the orientation the panel shows, which only `display_hal_tick` changes. Read it here and in touch, never the IMU directly, or `ro` is ignored and strips can land in a half-switched frame. **Must complete inside LVGL's render budget** (a few ms at typical strip sizes). |
+| `display_hal_tick`          | Per-loop housekeeping. Rotating boards call `rotation_transition_tick(display_rotation_quadrant(), apply)` here: it blanks, switches (`apply`, or nullptr for CPU rotation), redraws and ramps the brightness back. `display_rotation_quadrant()` (`clawd_prefs.h`) is the IMU's quadrant on auto, else the app's fixed `ro`. No-op on boards without rotation. When the turn's size differs (an odd turn on a non-square panel), the transition calls `display_geometry_apply_turn()`: LVGL's resolution changes and the UI, face, mascot and performer are rebuilt at the new size while the panel is dark (`ui_relayout`, `director_relayout`). The driver's own rotation (`setRotation`) must therefore change its addressable width and height too; never reboot to apply one. |
 | `display_hal_round_area`    | LVGL invalidate-area hook. Most QSPI AMOLED drivers expect even-aligned flush regions; apply `& ~1` / `| 1` to coordinates. |
 
 ## `touch_hal.h`
 
 | Function          | Responsibility |
 |-------------------|----------------|
-| `touch_hal_init`  | Initialize the controller and configure interrupts or polling. Configure axis swap / mirror so coordinates returned in `touch_hal_read` match the panel's pixel coordinates after any rotation. |
+| `touch_hal_init`  | Initialize the controller and configure interrupts or polling. Configure axis swap / mirror so coordinates returned in `touch_hal_read` match the panel's pixel coordinates after any rotation. Boards that turn map native coordinates with `orient_map_touch(rotation_transition_shown(), …)` (`orientation.h`), so touch and picture always agree. |
 | `touch_hal_read`  | Return the latest sample. **Hard requirement: complete in well under 5 ms** — LVGL polls this every screen refresh and any I2C burst longer than a screen tick will visibly stutter. |
 
 Follow the project dependency policy when choosing a driver. The
@@ -86,20 +99,24 @@ nothing) is decided in its own `sound.cpp`, and shared code only calls the HAL.
 |------------------------------|----------------|
 | `imu_hal_init`               | Bring up the accelerometer. |
 | `imu_hal_tick`               | Sample the accelerometer at a low rate (~10 Hz) and update the rotation state with hysteresis. |
-| `imu_hal_rotation_quadrant`  | Current rotation, 0..3 (quarter turns CW). Used by `display_hal_draw_bitmap` on rotation-capable boards. Boards without rotation always return 0. |
+| `imu_hal_rotation_quadrant`  | Current rotation, 0..3 (quarter turns CW). The "auto" source behind `display_rotation_quadrant()`, which display and touch read instead. Boards without rotation always return 0. |
+| `imu_hal_fixed_quadrant`     | Optional. The quadrant showing the picture `n` quarter turns clockwise from upright, for a fixed `ro`. Default: `n`; override where quadrant 0 isn't upright or the quadrants count the other way (AMOLED 2.16 C6, LCD 1.54). |
 
 ## `board_info_hal.h` (optional)
 
-Weak defaults live in `firmware/src/board_info_default.cpp`; implement a
-function in your board folder only when it has something to report.
+The registry supplies defaults for optional hooks. Provide an override
+inside the preset namespace when the hardware needs it.
 
 | Function         | Responsibility |
 |------------------|----------------|
+| `board_serial_command` | Handle preset-specific commands and return true when consumed. The default returns false. DIY uses this for wiring setup. |
 | `board_hal_rev`  | Short, stable hardware-revision token for the `info` serial command (`{"env","ver","rev","link"}`), which the desktop flasher uses to identify a board before re-flashing. Default `""`. Valid after `board_init()`; return a static string. AMOLED-1.8 returns `sh8601_ft3168` or `co5300_cst816` from its boot-time probe. |
 
 ## Serial console commands
 
-`check_serial_cmd()` in `main.cpp` (115200 baud, newline-terminated):
+Use `device_console()` from `hal/console.h` for diagnostics. The 4848S040
+and the SenseCAP Indicator use UART0, which their USB serial chip is on. See `check_serial_cmd()`
+in `main.cpp` for commands at 115200 baud, newline-terminated.
 
 | Command                   | Reply |
 |---------------------------|-------|
@@ -110,7 +127,7 @@ function in your board folder only when it has something to report.
 | `ble`                     | `BLE status:` lines: state, bond count, owner, then each connected peer's address, identity address, encryption and bond flags. |
 | `disconnect`              | drops every BLE connection (no reply); the board re-advertises. |
 | `perf`                    | prints the redraw cost (refreshes, time, pixels sent, longest gap) of the last face rise, settle, drop and performance. |
-| `info`                    | one JSON line: `{"env":"waveshare_amoled_18","ver":"v1.9.0","rev":"co5300_cst816","link":"ble"}`. `env` comes from `-DCLAWD_ENV` (set per env in `platformio.ini` from `${this.__env__}`), `ver` from `-DCLAWD_VERSION` (defaults to `dev`; CI sets `PLATFORMIO_BUILD_FLAGS='-DCLAWD_VERSION=\"vX.Y.Z\"'`), `rev` from `board_hal_rev()`. |
+| `info`                    | one JSON line: `{"env":"waveshare_amoled_18","ver":"v1.9.0","rev":"co5300_cst816","link":"ble"}`. `env` comes from `CLAWD_ENV` (the public board ID selected in `board_registry.cpp` by the [hardware profile](adding-a-board.md#hardware-profiles)), `ver` from `-DCLAWD_VERSION` (defaults to `dev`; CI sets `PLATFORMIO_BUILD_FLAGS='-DCLAWD_VERSION=\"vX.Y.Z\"'`), `rev` from `board_hal_rev()`. |
 | `clawd <beat>`            | starts a Clawd beat now, for `screenshot` QA without waiting for the situation: `show`, `screensaver`, `attention`, `joy`, `lurk` (a lurk trip, PSRAM boards), `peek [x]` (curious face), `home` (return home). Replies `{"clawd":"show","ok":true}`. See `docs/clawd-director.md`. |
 
 ## Layout and visual checks

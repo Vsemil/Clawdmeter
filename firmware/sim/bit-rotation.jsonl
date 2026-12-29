@@ -1,0 +1,3 @@
+{"name":"Bit in portrait","hold_ms":1400,"pv":"codex","ok":true,"s":42,"sr":109,"w":17,"wr":2501,"st":"allowed","ro":0}
+{"name":"Alert in landscape","hold_ms":1500,"pv":"codex","ok":true,"s":42,"sr":107,"w":17,"wr":2499,"st":"allowed","ro":1,"m":"Test","k":"other"}
+{"name":"Portrait again","hold_ms":8000,"pv":"codex","ok":true,"s":42,"sr":105,"w":17,"wr":2497,"st":"allowed","ro":0}

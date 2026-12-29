@@ -24,6 +24,11 @@ struct UiText {
     const char* pair_cleared[3];
     const char* pair_holding;
 
+// Fable's number at the right end of the weekly reset line, after a dot in
+// the strip's colour (layout.cpp layout_fable_fits). `wf` runs 0-999, so the
+// layout sizes it for three digits.
+#define FABLE_LABEL "%d%%"
+
     // Card pills: session, weekly, then the spend-capped account's spending
     // and period, then the Codex main meter. The short set is for panels too narrow for the long one.
     const char* pill[5];

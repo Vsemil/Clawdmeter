@@ -2,7 +2,7 @@
 #include <string.h>
 
 static const struct { const char* code; AlertKind kind; } CODES[] = {
-    { "permission", AK_PERMISSION }, { "other", AK_PERMISSION },
+    { "permission", AK_PERMISSION }, { "other", AK_OTHER },
     { "question", AK_QUESTION },     { "idle", AK_IDLE },
     { "elicitation", AK_ELICITATION },
     { "done", AK_DONE },             { "limit", AK_LIMIT },

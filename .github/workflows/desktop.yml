@@ -7,6 +7,9 @@ on:
       - "firmware/src/bit_art.h"
       - "firmware/src/splash_animations.h"
       - "tools/packaging/macos-info.sh"
+      - "firmware/src/boards/diy_esp32/catalog.def"
+      - "firmware/src/board_presets.def"
+      - "firmware/src/legacy_boards.def"
       - ".github/workflows/desktop.yml"
       - ".github/actions/linux-desktop-deps/**"
   push:
@@ -18,6 +21,9 @@ on:
       - "firmware/src/bit_art.h"
       - "firmware/src/splash_animations.h"
       - "tools/packaging/macos-info.sh"
+      - "firmware/src/boards/diy_esp32/catalog.def"
+      - "firmware/src/board_presets.def"
+      - "firmware/src/legacy_boards.def"
       - ".github/workflows/desktop.yml"
       - ".github/actions/linux-desktop-deps/**"
   workflow_dispatch:

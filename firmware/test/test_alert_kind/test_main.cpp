@@ -14,7 +14,7 @@ static void test_parse(void) {
     TEST_ASSERT_EQUAL_INT(AK_NONE, alert_kind_parse(nullptr));
     TEST_ASSERT_EQUAL_INT(AK_NONE, alert_kind_parse("nope"));
     TEST_ASSERT_EQUAL_INT(AK_PERMISSION, alert_kind_parse("permission"));
-    TEST_ASSERT_EQUAL_INT(AK_PERMISSION, alert_kind_parse("other"));   // follows permission, like the app
+    TEST_ASSERT_EQUAL_INT(AK_OTHER, alert_kind_parse("other"));
     TEST_ASSERT_EQUAL_INT(AK_DONE, alert_kind_parse("done"));
     TEST_ASSERT_EQUAL_INT(AK_CAL_START, alert_kind_parse("calstart"));
     TEST_ASSERT_EQUAL_INT(AK_MESSAGE, alert_kind_parse("msg"));

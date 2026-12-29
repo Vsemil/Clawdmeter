@@ -1,5 +1,6 @@
 #include "chime.h"
 #include <Arduino.h>
+#include "hal/console.h"
 #include "ESP_I2S.h"
 #include "es8311.h"
 #include <string.h>
@@ -95,7 +96,7 @@ static bool start_i2s(void) {
     i2s.setPins(cfg.bclk, cfg.ws, cfg.dout, cfg.din, cfg.mclk);
     if (i2s.begin(I2S_MODE_STD, cfg.sample_rate, I2S_DATA_BIT_WIDTH_16BIT,
                   I2S_SLOT_MODE_STEREO, I2S_STD_SLOT_BOTH)) return true;
-    Serial.println("chime: I2S init failed");
+    device_console().println("chime: I2S init failed");
     return false;
 }
 
@@ -125,7 +126,7 @@ static bool allocate(void) {
     const size_t block = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     const size_t room = block > CHIME_RAM_RESERVE ? (block - CHIME_RAM_RESERVE) / sizeof(int16_t) : 0;
     const uint32_t frames = room < want ? (uint32_t)room : want;
-    Serial.printf("chime: largest internal block %u bytes, room for %u of %u frames\n",
+    device_console().printf("chime: largest internal block %u bytes, room for %u of %u frames\n",
                   (unsigned)block, (unsigned)frames, (unsigned)want);
     if (frames < (uint32_t)(CHIME_MIN_S * rate)) return false;
     pcm = (int16_t*)heap_caps_malloc((size_t)frames * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -146,7 +147,7 @@ static bool render(void) {
         pcm[n] = (int16_t)s;
         if ((n & 2047) == 2047) vTaskDelay(1);  // let the idle task (and its watchdog) run
     }
-    Serial.printf("chime: rendered %u frames at %d Hz in %lu ms (at %lu ms since boot)\n",
+    device_console().printf("chime: rendered %u frames at %d Hz in %lu ms (at %lu ms since boot)\n",
                   (unsigned)frames, cfg.sample_rate, (unsigned long)(millis() - t0),
                   (unsigned long)millis());
     return true;
@@ -167,14 +168,14 @@ static void render_melodies(void) {
         mel_len[m] = frames;
         mel_pcm[m] = buf;
     }
-    Serial.printf("chime: rendered the melodies in %lu ms (at %lu ms since boot)\n",
+    device_console().printf("chime: rendered the melodies in %lu ms (at %lu ms since boot)\n",
                   (unsigned long)(millis() - t0), (unsigned long)millis());
 }
 
 static void start_playback(uint8_t m = MELODY_DING);
 
 static void render_task(void* arg) {
-    if (!render()) Serial.println("chime: no room to pre-render the ding");
+    if (!render()) device_console().println("chime: no room to pre-render the ding");
     portENTER_CRITICAL(&state_lock);
     rendering = false;
     const bool play = pending;
@@ -248,13 +249,13 @@ static void chime_task(void* arg) {
     const bool buffered = buf != nullptr;
 #if !SOC_CPU_HAS_FPU
     if (!buffered) {
-        Serial.println("chime: no ding buffer (not enough internal RAM), skipped");
+        device_console().println("chime: no ding buffer (not enough internal RAM), skipped");
         playing = false;
         vTaskDelete(nullptr);
     }
 #endif
     if (cfg.idle_off && !start_i2s()) {
-        Serial.println("chime: I2S restart failed, ding skipped");
+        device_console().println("chime: I2S restart failed, ding skipped");
         playing = false;
         vTaskDelete(nullptr);
     }
@@ -290,7 +291,7 @@ static bool setup_codec(void) {
         return true;
     }
     if (es8311_setup()) return true;
-    Serial.println("chime: ES8311 init failed");
+    device_console().println("chime: ES8311 init failed");
     return false;
 }
 
@@ -310,7 +311,7 @@ bool chime_init(const ChimeConfig& c) {
     ready = true;
     // No boot ding: the device may start at night, before the app has said
     // how loud to be (quiet hours, `vo`).
-    Serial.println(es ? "chime: ES8311 ready" : "chime: I2S amp ready (no codec)");
+    device_console().println(es ? "chime: ES8311 ready" : "chime: I2S amp ready (no codec)");
     return true;
 }
 

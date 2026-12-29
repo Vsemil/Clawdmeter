@@ -3,6 +3,8 @@
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 
+namespace CLAWD_BOARD {
+
 // TODO: pick the right driver class from Arduino_GFX_Library (e.g.
 // Arduino_CO5300, Arduino_SH8601, Arduino_NV3041A). Most QSPI AMOLED
 // panels are supported in the upstream library — check the panel's
@@ -34,7 +36,7 @@ void display_hal_draw_bitmap(int32_t x, int32_t y, int32_t w, int32_t h,
     // gfx->draw16bitRGBBitmap(x, y, (uint16_t*)pixels, w, h);
     //
     // If your panel needs CPU rotation (no native MADCTL rotate), set
-    // BOARD_HAS_ROTATION=1 in board.h, allocate a rotation strip buffer
+    // BOARD_ORIENT_TURNS in board.h, allocate a rotation strip buffer
     // in display_hal_begin(), and transform (x, y, w, h) + pixels here.
     // See boards/waveshare_amoled_216/display.cpp for a worked example.
 }
@@ -52,3 +54,5 @@ void display_hal_round_area(int32_t* x1, int32_t* y1, int32_t* x2, int32_t* y2) 
     *x2 = *x2 | 1;
     *y2 = *y2 | 1;
 }
+
+}  // namespace CLAWD_BOARD

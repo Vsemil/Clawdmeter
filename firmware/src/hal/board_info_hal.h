@@ -12,3 +12,6 @@ const char* board_hal_rev(void);
 // Restart the device (a language change re-lays out the UI from boot). The
 // shared default restarts the ESP32; the simulator has nothing to restart.
 void board_hal_restart(void);
+// Optional board-specific configuration commands over local USB only.
+// Return true when consumed. No stock board accepts pin changes.
+bool board_serial_command(const char* command);

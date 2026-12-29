@@ -1,9 +1,13 @@
+#include "../../clawd_prefs.h"
 #include "../../hal/touch_hal.h"
 #include "../../hal/imu_hal.h"
+#include "../../rotation_transition.h"
 #include "board.h"
 #include "rotation_map.h"
 #include <Arduino.h>
 #include <Wire.h>
+
+namespace CLAWD_BOARD {
 
 // Minimal CST820 reader (same FocalTech-style layout as the 1.8 port's CST816):
 //   reg 0x02: low nibble = finger count; 0x03/0x04 = X hi/lo; 0x05/0x06 = Y hi/lo
@@ -34,7 +38,7 @@ static void touch_poll(void) {
     uint16_t py = ((uint16_t)(yH & 0x0F) << 8) | yL;
     if (px >= LCD_WIDTH)  px = LCD_WIDTH - 1;
     if (py >= LCD_HEIGHT) py = LCD_HEIGHT - 1;
-    rot_inverse(imu_hal_rotation_quadrant(), LCD_WIDTH, px, py, &touch_x, &touch_y);
+    rot_inverse(rotation_transition_shown(), LCD_WIDTH, px, py, &touch_x, &touch_y);
     touch_pressed = true;
 }
 
@@ -69,3 +73,5 @@ void touch_hal_read(uint16_t* x, uint16_t* y, bool* pressed) {
     *y = touch_y;
     *pressed = touch_pressed;
 }
+
+}  // namespace CLAWD_BOARD

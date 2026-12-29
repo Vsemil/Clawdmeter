@@ -1,13 +1,14 @@
 #include "../../hal/board_caps.h"
 #include "board.h"
 
+namespace CLAWD_BOARD {
+
 static const BoardCaps caps = {
     .name         = BOARD_NAME,
     .width        = LCD_WIDTH,
     .height       = LCD_HEIGHT,
     .round_panel = false,
     .button_count = 0,   // no BOOT/primary key: the GPIO 38 key is the PWR role
-    .has_rotation = (bool)BOARD_HAS_ROTATION,
     .has_battery  = (bool)BOARD_HAS_BATTERY,
     .has_imu      = (bool)BOARD_HAS_IMU,
     .minimal_ui   = false,   // full animated UI
@@ -17,3 +18,5 @@ static const BoardCaps caps = {
 };
 
 const BoardCaps& board_caps(void) { return caps; }
+
+}  // namespace CLAWD_BOARD

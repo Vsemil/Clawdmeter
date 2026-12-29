@@ -16,6 +16,8 @@ public:
     // Char-buffer string overloads only (no Arduino String in the sim).
     size_t  getString(const char* key, char* value, size_t max_len);
     size_t  putString(const char* key, const char* value);
+    int8_t  getChar(const char* key, int8_t def = 0) { return (int8_t)getUChar(key, (uint8_t)def); }
+    size_t  putChar(const char* key, int8_t value) { return putUChar(key, (uint8_t)value); }
     int32_t getInt(const char* key, int32_t def = 0);
     size_t  putInt(const char* key, int32_t value);
     bool    isKey(const char* key);

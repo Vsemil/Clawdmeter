@@ -108,7 +108,7 @@ const UiText UI_TEXT_EN = {
       SPINNER "Stale" ELLIPSIS,     SPINNER "Resting" ELLIPSIS },
     { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" },
     { "", "Permission needed", "Question for you", "Waiting for you", "MCP request",
-      "Done!", "Limit almost hit!", "Limits refreshed!", "Meeting soon!", "Meeting started!", "" },
+      "Done!", "Limit almost hit!", "Limits refreshed!", "Meeting soon!", "Meeting started!", "", "Check Claude Code" },
     WORDS_EN, COUNT(WORDS_EN),
 };
 
@@ -143,7 +143,7 @@ const UiText UI_TEXT_RU = {
       SPINNER "Устарело" ELLIPSIS,  SPINNER "Отдыхает" ELLIPSIS },
     { "вс", "пн", "вт", "ср", "чт", "пт", "сб" },
     { "", "Нужно разрешение", "Вопрос к вам", "Клод ждёт ответа", "Запрос MCP",
-      "Готово!", "Лимит близко!", "Лимиты обновились!", "Скоро встреча!", "Встреча началась!", "" },
+      "Готово!", "Лимит близко!", "Лимиты обновились!", "Скоро встреча!", "Встреча началась!", "", "Проверьте Claude Code" },
     WORDS_RU, COUNT(WORDS_RU),
 };
 

@@ -1,7 +1,11 @@
 #include "../../hal/display_hal.h"
+#include "../../clawd_prefs.h"
+#include "../../rotation_transition.h"
 #include "board.h"
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
+
+namespace CLAWD_BOARD {
 
 // ILI9341 over plain 4-wire SPI on the ESP32's native HSPI pins. Same shape as
 // the LCD-1.54 ST7789 port — Arduino_GFX hides the bus, the panel has no
@@ -38,13 +42,13 @@ void display_hal_init(void) {
 #endif
 
 #ifdef CYD_ILI9341_TYPE2
-    gfx = new Arduino_ILI9341(bus, LCD_RST, LCD_ROTATION, ips,
+    gfx = new Arduino_ILI9341(bus, LCD_RST, 0 /* portrait; display_hal_tick turns it */, ips,
                               LCD_NATIVE_WIDTH, LCD_NATIVE_HEIGHT,
                               0, 0, 0, 0,
                               ili9341_type2_init_operations,
                               sizeof(ili9341_type2_init_operations));
 #else
-    gfx = new Arduino_ILI9341(bus, LCD_RST, LCD_ROTATION, ips,
+    gfx = new Arduino_ILI9341(bus, LCD_RST, 0 /* portrait; display_hal_tick turns it */, ips,
                               LCD_NATIVE_WIDTH, LCD_NATIVE_HEIGHT);
 #endif
 }
@@ -58,8 +62,9 @@ void display_hal_begin(void) {
     ledcAttach(LCD_BL, 5000 /* Hz */, 8 /* bits */);
     ledcWrite(LCD_BL, 200);
 
-    Serial.printf("Display ILI9341 ready (%dx%d, HSPI %d MHz)\n",
-                  LCD_WIDTH, LCD_HEIGHT, LCD_SPI_SPEED / 1000000);
+    rotation_transition_begin(0);
+    Serial.printf("Display ILI9341 ready (%dx%d native, HSPI %d MHz)\n",
+                  LCD_NATIVE_WIDTH, LCD_NATIVE_HEIGHT, LCD_SPI_SPEED / 1000000);
 }
 
 void display_hal_set_brightness(uint8_t level) {
@@ -71,11 +76,20 @@ void display_hal_draw_bitmap(int32_t x, int32_t y, int32_t w, int32_t h,
     if (gfx) gfx->draw16bitRGBBitmap(x, y, (uint16_t*)pixels, w, h);
 }
 
+// Portrait (0) or landscape (1), from `ro`: Arduino_ILI9341::setRotation,
+// the same call the old landscape image made at construction. The shared
+// transition blanks, switches, relays out at the new size and ramps back
+// (rotation_transition.h), from loop(), never inside a flush.
+static void apply_rotation(uint8_t r) { gfx->setRotation(r); }
+
 void display_hal_tick(void) {
-    // No rotation cycle on this board.
+    if (!gfx) return;
+    rotation_transition_tick(display_rotation_quadrant(), apply_rotation);
 }
 
 // ILI9341 over SPI has no flush-region alignment requirement.
 void display_hal_round_area(int32_t* x1, int32_t* y1, int32_t* x2, int32_t* y2) {
     (void)x1; (void)y1; (void)x2; (void)y2;
 }
+
+}  // namespace CLAWD_BOARD

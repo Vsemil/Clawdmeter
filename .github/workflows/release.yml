@@ -1,10 +1,10 @@
 name: Release
 
-# Push a tag like v1.9.0 to publish a GitHub Release with:
-#   <env>-<tag>.bin           one merged image per hardware env, flashed at 0x0
-#   manifest.json (legacy desktop), manifest-v<major>.json (v3 onwards)
-#                             {version, boards: [{env, chip, flash_size,
-#                             display_name, file, offset, size, sha256}]}
+# Push a tag like v3.0.0 to publish a GitHub Release with:
+#   shared_<chip>-<tag>.bin   raw application, one per chip
+#   boot_*.bin, preset_*.bin  USB boot prefixes and preset sectors
+#   manifest-v<major>.json    current catalog (schema 2)
+#   manifest.json             pinned legacy catalog and dedicated images
 #   webtools-<env>.json       ESP Web Tools manifest per board (browser flasher)
 #   clawdmeter-<tag>-*.tar.gz / .zip   desktop app: Linux binary, macOS
 #                             Clawdmeter.app (universal), Windows .exe
@@ -48,11 +48,10 @@ env:
 
 jobs:
   envs:
-    name: List hardware envs
+    name: List chip families
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.envs.outputs.matrix }}
-      names: ${{ steps.envs.outputs.names }}
       tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -60,7 +59,7 @@ jobs:
         id: version
         env:
           TAG: ${{ inputs.version || (github.ref_type == 'tag' && github.ref_name) || '' }}
-        # The firmware, manifest.json and the app's update check all compare
+        # The firmware, catalog and the app's update check all compare
         # this numerically; `v*` alone would also match e.g. `very-old`.
         run: |
           if [[ -z "$TAG" ]]; then TAG=$(cat tools/packaging/release-version); fi
@@ -68,11 +67,11 @@ jobs:
             echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH[-prerelease]"
             exit 1
           fi
+          export TAG
+          PYTHONPATH=tools/ci python3 -c 'import os; from package_firmware import catalog_name; print(catalog_name(os.environ["TAG"]))'
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
       - id: envs
-        run: |
-          echo "matrix=$(python3 tools/ci/hardware_envs.py --matrix)" >> "$GITHUB_OUTPUT"
-          echo "names=$(python3 tools/ci/hardware_envs.py)" >> "$GITHUB_OUTPUT"
+        run: echo "matrix=$(python3 tools/ci/hardware_envs.py --matrix)" >> "$GITHUB_OUTPUT"
 
   firmware:
     name: Firmware ${{ matrix.env }}
@@ -83,7 +82,7 @@ jobs:
       TAG: ${{ needs.envs.outputs.tag }}
       PLATFORMIO_BUILD_FLAGS: -DCLAWD_VERSION=\"${{ needs.envs.outputs.tag }}\"
     strategy:
-      # One board's failure shouldn't hide the others'; publish needs all.
+      # Each family can report its own failures. Publish needs them all.
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.envs.outputs.matrix) }}
@@ -92,11 +91,12 @@ jobs:
       - uses: ./.github/actions/setup-pio
         with:
           cache-key: ${{ matrix.board }}
-      - run: pio run -d firmware -e "${{ matrix.env }}"
-      - name: Merge bootloader + partitions + boot_app0 + app
-        run: >-
-          python tools/ci/merge_firmware.py --env "${{ matrix.env }}"
-          --version "$TAG" --out-dir dist
+      - name: Build one application and package its USB assets
+        env:
+          FAMILY: ${{ matrix.env }}
+        run: |
+          pio run -d firmware -e "$FAMILY"
+          python tools/ci/merge_firmware.py --env "$FAMILY" --version "$TAG" --out-dir dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: firmware-${{ matrix.env }}
@@ -263,18 +263,18 @@ jobs:
           path: dist
           pattern: "{firmware,desktop}-*"
           merge-multiple: true
-      - name: manifest.json + ESP Web Tools manifests
+      - name: Current firmware catalog and ESP Web Tools manifests
         run: |
-          python3 tools/ci/make_manifest.py --version "$TAG" \
-            --dist dist --expect '${{ needs.envs.outputs.names }}'
-          python3 tools/ci/make_webtools_manifest.py --dist dist
-          rm -f dist/*-"$TAG".json   # per-env sidecars, folded into manifest.json
-          cat dist/manifest.json
+          python3 tools/ci/make_manifest.py --version "$TAG" --dist dist
+          major="${TAG%%.*}"
+          python3 tools/ci/make_webtools_manifest.py --dist dist --manifest "dist/manifest-$major.json"
+          rm dist/shared_*-"$TAG".json
       - name: Package current and legacy firmware
         env:
           GH_TOKEN: ${{ github.token }}
-          # Pin the last dedicated release. Set to "" to retire legacy downloads.
-          LEGACY_FIRMWARE_TAG: "v2.9.0"
+          # Keep the last dedicated images available to v2 installers.
+          # Set to "" to retire legacy downloads.
+          LEGACY_FIRMWARE_TAG: "v2.9.1-ru.bit.4"
         run: |
           python3 tools/ci/package_firmware.py --dist dist --version "$TAG" --legacy-tag "$LEGACY_FIRMWARE_TAG"
           # A stable release is also the updater's source on all three platforms.

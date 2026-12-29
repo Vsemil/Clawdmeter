@@ -4,6 +4,20 @@ A fork of [HermannBjorgvin/Clawdmeter](https://github.com/HermannBjorgvin/Clawdm
 that turns the device into a desk-side usage monitor in Russian or
 English.
 
+## Based on v3.0.0 and [#338](https://github.com/HermannBjorgvin/Clawdmeter/pull/338)
+
+- The desktop selects a board preset and one of three shared firmware
+  images. Compatible boards running this fork's published
+  `v2.9.1-ru.bit.4` can migrate over Bluetooth. The v2 catalog stays
+  available for older installers.
+- With the desktop app running, `clawdmeter screenshot screen.png` saves
+  the paired display over Bluetooth on supported boards with PSRAM.
+- Bit keeps the purple status line, animations and screensaver across
+  orientation changes. Turning a rectangular display also keeps an active
+  alert and its Russian or English caption.
+- The new orientation settings and custom display setup follow the app's
+  language. The five-minute idle timer remains the default on USB.
+
 ## Based on v2.9.1
 
 - The app and firmware share the upstream reset formats, display schedule
@@ -90,7 +104,7 @@ English.
 
 ## A standalone fork
 
-- Its own releases: tags `vX.Y.Z-ru.N` on upstream's X.Y.Z, published as full
+- Its own releases use tags `vX.Y.Z-ru.bit.N` or `vX.Y.Z-ru.N`, published as full
   releases by `release.yml` (`-rc`/`-beta`/`-alpha` stay prereleases). The
   app's default `release_repo` is `Vsemil/Clawdmeter`, so it flashes this
   fork's firmware and offers its updates.

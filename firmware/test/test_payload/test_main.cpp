@@ -141,6 +141,26 @@ static void test_language(void) {
     TEST_ASSERT_EQUAL_STRING("too", d.lang);       // truncated, then unknown: ignored
 }
 
+static void test_rotation(void) {
+    UsageData d;
+    TEST_ASSERT_TRUE(payload_parse("{}", &d, nullptr));
+    TEST_ASSERT_EQUAL_INT(-2, d.rotation);          // absent: keep the saved setting
+    TEST_ASSERT_TRUE(payload_parse("{\"ro\":-1}", &d, nullptr));
+    TEST_ASSERT_EQUAL_INT(-1, d.rotation);          // auto
+    for (int q = 0; q <= 3; q++) {
+        char json[16];
+        snprintf(json, sizeof json, "{\"ro\":%d}", q);
+        TEST_ASSERT_TRUE(payload_parse(json, &d, nullptr));
+        TEST_ASSERT_EQUAL_INT(q, d.rotation);
+    }
+    TEST_ASSERT_TRUE(payload_parse("{\"ro\":4}", &d, nullptr));
+    TEST_ASSERT_EQUAL_INT(-2, d.rotation);          // out of range: ignored
+    TEST_ASSERT_TRUE(payload_parse("{\"ro\":-2}", &d, nullptr));
+    TEST_ASSERT_EQUAL_INT(-2, d.rotation);
+    TEST_ASSERT_TRUE(payload_parse("{\"ro\":\"auto\"}", &d, nullptr));
+    TEST_ASSERT_EQUAL_INT(-2, d.rotation);          // not a number: ignored
+}
+
 static void test_pace_marker(void) {
     UsageData d;
     TEST_ASSERT_TRUE(payload_parse("{\"ok\":true}", &d, nullptr));
@@ -279,6 +299,30 @@ static void test_theme(void) {
     TEST_ASSERT_EQUAL_HEX32_ARRAY(want, got, TH_COUNT);   // untouched
     TEST_ASSERT_TRUE(payload_parse("{\"th\":5}", &d, nullptr));
     TEST_ASSERT_FALSE(d.has_theme);
+}
+
+// The number beside the reset line (fable_label_shown) shows from 1 %, as
+// parsed: never for an absent or 0 % `wf`, on a Codex screen, on a
+// spend-capped account or on a 1-bit panel.
+static bool label_for(const char* json, bool mono = false) {
+    UsageData d;
+    TEST_ASSERT_TRUE(payload_parse(json, &d, nullptr));
+    return fable_label_shown(d.fable_pct, d.codex, d.enterprise, mono);
+}
+
+static void test_fable_label_shown(void) {
+    TEST_ASSERT_FALSE(label_for("{\"w\":60,\"ok\":true}"));
+    TEST_ASSERT_FALSE(label_for("{\"w\":60,\"wf\":0,\"ok\":true}"));
+    TEST_ASSERT_FALSE(label_for("{\"w\":60,\"wf\":0.4,\"ok\":true}"));   // rounds to 0
+    TEST_ASSERT_TRUE(label_for("{\"w\":60,\"wf\":0.5,\"ok\":true}"));    // rounds to 1
+    TEST_ASSERT_TRUE(label_for("{\"w\":60,\"wf\":100,\"ok\":true}"));
+    TEST_ASSERT_TRUE(label_for("{\"w\":48,\"wf\":3,\"acct\":\"week\",\"ok\":true}"));
+    TEST_ASSERT_FALSE(label_for("{\"w\":60,\"wf\":40,\"pv\":\"codex\",\"ok\":true}"));
+    // The parser already drops `wf` on a Codex screen; the rule holds anyway.
+    TEST_ASSERT_TRUE(fable_label_shown(40, false, false, false));
+    TEST_ASSERT_FALSE(fable_label_shown(40, true, false, false));
+    TEST_ASSERT_FALSE(label_for("{\"s\":88,\"wf\":40,\"acct\":\"ent\",\"tp\":52,\"ok\":true}"));
+    TEST_ASSERT_FALSE(label_for("{\"w\":60,\"wf\":40,\"ok\":true}", true));
 }
 
 // `wf`: Fable's weekly %, unknown (-1) unless sent; fable_bar_pct() maps it
@@ -436,9 +480,11 @@ int main(void) {
     RUN_TEST(test_reset_time);
     RUN_TEST(test_reset_time_keys);
     RUN_TEST(test_display_sleep);
+    RUN_TEST(test_rotation);
     RUN_TEST(test_button_actions);
     RUN_TEST(test_theme);
     RUN_TEST(test_fable_weekly);
+    RUN_TEST(test_fable_label_shown);
     RUN_TEST(test_long_strings_truncate);
     RUN_TEST(test_account_name);
     return UNITY_END();

@@ -1,11 +1,13 @@
+#include "../../hal/driver_instance.h"
 #include "../../hal/touch_hal.h"
 #include "board.h"
-#include "../../hal/imu_hal.h"
+#include "../../rotation_transition.h"
 #include <Arduino.h>
 #include <Wire.h>
 #include <TouchDrvCST.hpp>
 
-static TouchDrvCST92xx touch;
+namespace CLAWD_BOARD {
+
 static volatile bool touch_data_ready = false;
 static bool touch_pressed = false;
 static uint16_t touch_x = 0;
@@ -16,6 +18,7 @@ static void IRAM_ATTR touch_isr(void) {
 }
 
 void touch_hal_init(void) {
+    auto& touch = driver_instance<TouchDrvCST92xx>();
     touch.setPins(TP_RST, TP_INT);
     if (!touch.begin(Wire, CST9220_ADDR)) {
         Serial.println("Touch init failed");
@@ -34,7 +37,7 @@ void touch_hal_init(void) {
 static void to_display_frame(uint16_t* x, uint16_t* y) {
     const uint16_t N = LCD_WIDTH - 1;   // square panel
     const uint16_t tx = *x > N ? N : *x, ty = *y > N ? N : *y;
-    switch (imu_hal_rotation_quadrant()) {
+    switch (rotation_transition_shown()) {
     case 1: *x = ty;     *y = N - tx; break;   // drawn (x,y) -> (N-y, x)
     case 2: *x = N - tx; *y = N - ty; break;   // drawn (x,y) -> (N-x, N-y)
     case 3: *x = N - ty; *y = tx;     break;   // drawn (x,y) -> (y, N-x)
@@ -43,6 +46,7 @@ static void to_display_frame(uint16_t* x, uint16_t* y) {
 }
 
 void touch_hal_read(uint16_t* x, uint16_t* y, bool* pressed) {
+    auto& touch = driver_instance<TouchDrvCST92xx>();
     if (touch_data_ready) {
         touch_data_ready = false;
         const TouchPoints& pts = touch.getTouchPoints();
@@ -57,3 +61,5 @@ void touch_hal_read(uint16_t* x, uint16_t* y, bool* pressed) {
     to_display_frame(x, y);
     *pressed = touch_pressed;
 }
+
+}  // namespace CLAWD_BOARD

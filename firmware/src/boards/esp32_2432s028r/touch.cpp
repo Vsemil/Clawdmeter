@@ -1,7 +1,11 @@
 #include "../../hal/touch_hal.h"
 #include "board.h"
+#include "../../orientation.h"
+#include "../../rotation_transition.h"
 #include <Arduino.h>
 #include <SPI.h>
+
+namespace CLAWD_BOARD {
 
 // XPT2046 resistive touch — the first non-capacitive panel in the tree.
 //
@@ -21,8 +25,14 @@
 //     conversions and gated on TP_PRESSURE_MIN, otherwise release transients
 //     land as phantom taps in the corner.
 
-static SPIClass    touch_spi(VSPI);
-static SPISettings touch_cfg(TP_SPI_SPEED, MSBFIRST, SPI_MODE0);
+static SPIClass& touch_spi() {
+    static SPIClass instance(VSPI);
+    return instance;
+}
+static SPISettings& touch_cfg() {
+    static SPISettings instance(TP_SPI_SPEED, MSBFIRST, SPI_MODE0);
+    return instance;
+}
 
 // XPT2046 control bytes: start | A2A1A0 | 12-bit | differential | power-down.
 static const uint8_t CMD_X  = 0xD0;
@@ -33,9 +43,9 @@ static const uint8_t CMD_Z2 = 0xC0;
 // One conversion. The result arrives in the 16 clocks after the command with
 // a one-clock delay, hence the >> 3 to land the 12 significant bits.
 static uint16_t xpt_read(uint8_t cmd) {
-    touch_spi.transfer(cmd);
-    const uint16_t hi = touch_spi.transfer(0x00);
-    const uint16_t lo = touch_spi.transfer(0x00);
+    touch_spi().transfer(cmd);
+    const uint16_t hi = touch_spi().transfer(0x00);
+    const uint16_t lo = touch_spi().transfer(0x00);
     return (uint16_t)(((hi << 8) | lo) >> 3);
 }
 
@@ -57,14 +67,14 @@ void touch_hal_init(void) {
     pinMode(TP_IRQ, INPUT);
     pinMode(TP_CS, OUTPUT);
     digitalWrite(TP_CS, HIGH);
-    touch_spi.begin(TP_CLK, TP_MISO, TP_MOSI, TP_CS);
+    touch_spi().begin(TP_CLK, TP_MISO, TP_MOSI, TP_CS);
 
     // One throwaway conversion leaves the chip in a known powered-down state
     // and confirms the bus is wired; the XPT2046 has no ID register to probe.
     digitalWrite(TP_CS, LOW);
-    touch_spi.beginTransaction(touch_cfg);
+    touch_spi().beginTransaction(touch_cfg());
     (void)xpt_read(CMD_Z1);
-    touch_spi.endTransaction();
+    touch_spi().endTransaction();
     digitalWrite(TP_CS, HIGH);
 
     Serial.printf("Touch XPT2046 on SPI (CLK %d, CS %d, IRQ %d) @ %d kHz\n",
@@ -81,7 +91,7 @@ void touch_hal_read(uint16_t* x, uint16_t* y, bool* pressed) {
     }
 
     digitalWrite(TP_CS, LOW);
-    touch_spi.beginTransaction(touch_cfg);
+    touch_spi().beginTransaction(touch_cfg());
 
     const uint16_t z1 = xpt_read(CMD_Z1);
     const uint16_t z2 = xpt_read(CMD_Z2);
@@ -92,7 +102,7 @@ void touch_hal_read(uint16_t* x, uint16_t* y, bool* pressed) {
         xs[i] = xpt_read(CMD_X);
     }
 
-    touch_spi.endTransaction();
+    touch_spi().endTransaction();
     digitalWrite(TP_CS, HIGH);
 
     // Pressure rises with z1 and falls with z2; below the floor it's a
@@ -119,8 +129,14 @@ void touch_hal_read(uint16_t* x, uint16_t* y, bool* pressed) {
     b = 4095u - b;
 #endif
 
-    *x = (uint16_t)((a * (LCD_WIDTH - 1)) / 4095u);
-    *y = (uint16_t)((b * (LCD_HEIGHT - 1)) / 4095u);
+    // Calibrated in the native portrait frame, then turned to what the panel
+    // shows (never the requested turn, so touch can't run ahead of it).
+    const int px = (int)((a * (LCD_NATIVE_WIDTH - 1)) / 4095u);
+    const int py = (int)((b * (LCD_NATIVE_HEIGHT - 1)) / 4095u);
+    int tx, ty;
+    orient_map_touch(rotation_transition_shown(), LCD_NATIVE_WIDTH, LCD_NATIVE_HEIGHT, px, py, &tx, &ty);
+    *x = (uint16_t)tx;
+    *y = (uint16_t)ty;
     *pressed = true;
 
 #ifdef TOUCH_DEBUG
@@ -135,3 +151,5 @@ void touch_hal_read(uint16_t* x, uint16_t* y, bool* pressed) {
     }
 #endif
 }
+
+}  // namespace CLAWD_BOARD
