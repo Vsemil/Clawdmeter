@@ -16,7 +16,7 @@ name: Release
 # Nothing is signed beyond the ad-hoc macOS signature; the README says how
 # to get past Gatekeeper and SmartScreen. Icons and the .desktop entry live in
 # tools/packaging/.
-# This fork tags vX.Y.Z-ru.N (upstream's X.Y.Z): full releases. Tags with
+# This fork tags vX.Y.Z-ru.N and vX.Y.Z-ru.bit.N as full releases. Tags with
 # -rc/-beta/-alpha (v1.9.0-rc.1) publish as prereleases, which the desktop
 # app's "latest release" check skips.
 
@@ -286,6 +286,20 @@ jobs:
             test -s "$file" || { echo "::error::Missing desktop package $file"; exit 1; }
           done
           sha256sum -- * > SHA256SUMS
+      - name: Check release notes against the assembled downloads
+        working-directory: dist
+        run: |
+          sha256sum --check --strict --quiet SHA256SUMS
+          notes="../docs/releases/$TAG.md"
+          if [[ -s "$notes" ]]; then
+            while IFS= read -r url; do
+              file=${url##*/}
+              if [[ "$url" != "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/$file" || ! -s "$file" ]]; then
+                echo "::error::Release notes link to an unavailable download: $url"
+                exit 1
+              fi
+            done < <(grep -Eo 'https://github\.com/[^ )]+/releases/download/[^ )]+' "$notes")
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist
